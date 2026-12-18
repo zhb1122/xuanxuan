@@ -5,8 +5,12 @@ use crate::encoder_basic::{clamp_even_dimensions, BasicH264Encoder};
 use crate::input::{default_input_backend, GestureInjector};
 use remotecraft_core::{
     clipboard, read_frame, write_frame, Hello, Message, VideoCodec, VideoConfig, VideoFrame,
-    DISPLAY_CAPABILITY,
+    DISPLAY_CAPABILITY, FILE_TRANSFER_CAPABILITY,
 };
+use std::collections::HashMap;
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -17,6 +21,161 @@ pub struct ShareParams {
     pub fps: u32,
     pub bitrate: u32,
     pub synthetic: bool,
+}
+
+struct FileSink {
+    file: std::fs::File,
+    part_path: PathBuf,
+    final_path: PathBuf,
+    written: u64,
+    size: u64,
+}
+
+fn sanitize_file_name(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "file.bin".to_string()
+    } else {
+        trimmed.chars().take(180).collect()
+    }
+}
+
+fn receive_dir() -> PathBuf {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let base = if home.join("Downloads").is_dir() {
+        home.join("Downloads")
+    } else {
+        home
+    };
+    base.join("璇璇接收")
+}
+
+fn unique_path(dir: &PathBuf, name: &str) -> PathBuf {
+    let candidate = dir.join(name);
+    let part = |p: &PathBuf| PathBuf::from(format!("{}.part", p.to_string_lossy()));
+    if !candidate.exists() && !part(&candidate).exists() {
+        return candidate;
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+        _ => (name.to_string(), String::new()),
+    };
+    for n in 1..10000 {
+        let c = dir.join(format!("{stem} ({n}){ext}"));
+        if !c.exists() && !part(&c).exists() {
+            return c;
+        }
+    }
+    dir.join(format!("{stem}-{}{ext}", std::process::id()))
+}
+
+fn handle_file_message(
+    msg: Message,
+    sinks: &mut HashMap<u32, FileSink>,
+    msg_tx: &tokio::sync::mpsc::Sender<Message>,
+) {
+    use Message::*;
+    match msg {
+        FileBegin { id, name, size } => {
+            let dir = receive_dir();
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                let _ = msg_tx.try_send(FileReceived {
+                    id,
+                    ok: false,
+                    message: format!("无法创建接收目录：{e}"),
+                });
+                return;
+            }
+            let safe = sanitize_file_name(&name);
+            let final_path = unique_path(&dir, &safe);
+            let part_path = PathBuf::from(format!("{}.part", final_path.to_string_lossy()));
+            match std::fs::File::create(&part_path) {
+                Ok(file) => {
+                    tracing::info!("receiving file {name} -> {}", final_path.display());
+                    sinks.insert(
+                        id,
+                        FileSink {
+                            file,
+                            part_path,
+                            final_path,
+                            written: 0,
+                            size,
+                        },
+                    );
+                }
+                Err(e) => {
+                    let _ = msg_tx.try_send(FileReceived {
+                        id,
+                        ok: false,
+                        message: format!("无法创建文件：{e}"),
+                    });
+                }
+            }
+        }
+        FileChunk { id, data } => {
+            let mut failed = None;
+            if let Some(sink) = sinks.get_mut(&id) {
+                if sink.written.saturating_add(data.len() as u64) > sink.size.saturating_add(64 * 1024 * 1024) {
+                    failed = Some("文件超过声明大小".to_string());
+                } else if let Err(e) = sink.file.write_all(&data) {
+                    failed = Some(format!("写入文件失败：{e}"));
+                } else {
+                    sink.written += data.len() as u64;
+                }
+            }
+            if let Some(reason) = failed {
+                if let Some(sink) = sinks.remove(&id) {
+                    let _ = std::fs::remove_file(&sink.part_path);
+                }
+                let _ = msg_tx.try_send(FileReceived {
+                    id,
+                    ok: false,
+                    message: reason,
+                });
+            }
+        }
+        FileEnd { id } => {
+            if let Some(sink) = sinks.remove(&id) {
+                let mut file = sink.file;
+                let _ = file.flush();
+                drop(file);
+                match std::fs::rename(&sink.part_path, &sink.final_path) {
+                    Ok(()) => {
+                        let path_text = sink.final_path.to_string_lossy().to_string();
+                        tracing::info!("file received: {path_text}");
+                        println!("REMOTECRAFT_FILE_RECEIVED {path_text}");
+                        let _ = msg_tx.try_send(FileReceived {
+                            id,
+                            ok: true,
+                            message: path_text,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&sink.part_path);
+                        let _ = msg_tx.try_send(FileReceived {
+                            id,
+                            ok: false,
+                            message: format!("保存文件失败：{e}"),
+                        });
+                    }
+                }
+            }
+        }
+        FileCancel { id, .. } => {
+            if let Some(sink) = sinks.remove(&id) {
+                let _ = std::fs::remove_file(&sink.part_path);
+            }
+        }
+        _ => {}
+    }
 }
 
 pub async fn serve_stream<S>(stream: S, params: ShareParams) -> anyhow::Result<()>
@@ -44,7 +203,11 @@ where
         host_name: params.host_name.clone(),
         screen_width: enc_w,
         screen_height: enc_h,
-        capabilities: vec![DISPLAY_CAPABILITY.into(), clipboard::CAPABILITY.into()],
+        capabilities: vec![
+            DISPLAY_CAPABILITY.into(),
+            clipboard::CAPABILITY.into(),
+            FILE_TRANSFER_CAPABILITY.into(),
+        ],
         displays: disp_list,
         selected_display: display_id,
     });
@@ -71,12 +234,18 @@ where
         }
     });
 
+    let clip_sync = Arc::new(parking_lot::Mutex::new(
+        clipboard::ClipboardSync::general().ok(),
+    ));
+
     let (switch_tx, mut switch_rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
     let pong_tx = msg_tx.clone();
+    let ack_tx = msg_tx.clone();
+    let read_clip = clip_sync.clone();
     let read_task = tokio::spawn(async move {
         let backend = default_input_backend();
         let mut gestures = GestureInjector::new();
-        let mut clip_sync = clipboard::ClipboardSync::general().ok();
+        let mut file_sinks: HashMap<u32, FileSink> = HashMap::new();
         while let Ok(msg) = read_frame(&mut reader).await {
             match msg {
                 Message::Input(ev) => {
@@ -86,9 +255,15 @@ where
                     backend.inject_gesture(&mut gestures, &g);
                 }
                 Message::ClipboardUpdate(cb) => {
-                    if let Some(ref mut cs) = clip_sync {
+                    if let Some(cs) = read_clip.lock().as_mut() {
                         let _ = cs.apply(&cb);
                     }
+                }
+                m @ (Message::FileBegin { .. }
+                | Message::FileChunk { .. }
+                | Message::FileEnd { .. }
+                | Message::FileCancel { .. }) => {
+                    handle_file_message(m, &mut file_sinks, &ack_tx);
                 }
                 Message::SwitchDisplay { display_id: next } => {
                     let _ = switch_tx.send(next);
@@ -100,9 +275,13 @@ where
                 _ => {}
             }
         }
+        for (_, sink) in file_sinks.drain() {
+            let _ = std::fs::remove_file(&sink.part_path);
+        }
     });
 
     let synthetic = params.synthetic;
+    let cap_clip = clip_sync.clone();
     let cap_tx = msg_tx;
     let capture_handle = tokio::task::spawn_blocking(move || {
         let mut capturer = Capturer::with_display(raw_w, raw_h, synthetic, display_id);
@@ -116,6 +295,7 @@ where
         let frame_interval = Duration::from_millis((1000 / u64::from(fps)).max(16));
         let start = Instant::now();
         let mut epoch = 0u64;
+        let mut last_clip_poll = Instant::now() - Duration::from_secs(1);
 
         loop {
             let tick_start = Instant::now();
@@ -136,6 +316,22 @@ where
                         height: enc_h,
                         epoch,
                     });
+                }
+            }
+
+            if last_clip_poll.elapsed() >= Duration::from_millis(250) {
+                last_clip_poll = Instant::now();
+                let update = cap_clip
+                    .lock()
+                    .as_mut()
+                    .and_then(|cs| cs.poll().ok().flatten());
+                if let Some(update) = update {
+                    if cap_tx
+                        .blocking_send(Message::ClipboardUpdate(update))
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
             }
 

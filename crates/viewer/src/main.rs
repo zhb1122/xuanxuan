@@ -16,10 +16,111 @@ use keymap_basic::{egui_key_to_vk, fit_aspect_rect, modifiers_mask};
 use remotecraft_cloud::rendezvous::{
     default_state_dir, load_settings, normalize_device_code, open_viewer_stream_with_peer,
 };
-use remotecraft_core::{read_frame, write_frame, InputEvent, Message};
+use remotecraft_core::{clipboard, read_frame, write_frame, InputEvent, Message};
 use std::io::BufRead;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+static NEXT_FILE_ID: AtomicU32 = AtomicU32::new(1);
+
+fn send_file_to_remote(
+    out_tx: &tokio::sync::mpsc::UnboundedSender<Message>,
+    status: &Arc<Mutex<String>>,
+    path: PathBuf,
+) {
+    let id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
+    let tx = out_tx.clone();
+    let status = status.clone();
+    std::thread::spawn(move || {
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file.bin".into());
+        let meta = match std::fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                if let Ok(mut g) = status.lock() {
+                    *g = format!("发送失败：{e}");
+                }
+                return;
+            }
+        };
+        if !meta.is_file() {
+            if let Ok(mut g) = status.lock() {
+                *g = "仅支持发送单个文件（不支持文件夹）".to_string();
+            }
+            return;
+        }
+        let size = meta.len();
+        if tx
+            .send(Message::FileBegin {
+                id,
+                name: name.clone(),
+                size,
+            })
+            .is_err()
+        {
+            return;
+        }
+        let mut file = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = tx.send(Message::FileCancel {
+                    id,
+                    reason: e.to_string(),
+                });
+                if let Ok(mut g) = status.lock() {
+                    *g = format!("发送失败：{e}");
+                }
+                return;
+            }
+        };
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut sent = 0u64;
+        loop {
+            match std::io::Read::read(&mut file, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx
+                        .send(Message::FileChunk {
+                            id,
+                            data: buf[..n].to_vec(),
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                    sent += n as u64;
+                    if let Ok(mut g) = status.lock() {
+                        *g = format!(
+                            "正在发送 {}（{:.1} / {:.1} MB）",
+                            name,
+                            sent as f64 / 1_048_576.0,
+                            size as f64 / 1_048_576.0
+                        );
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Message::FileCancel {
+                        id,
+                        reason: e.to_string(),
+                    });
+                    if let Ok(mut g) = status.lock() {
+                        *g = format!("发送失败：{e}");
+                    }
+                    return;
+                }
+            }
+        }
+        let _ = tx.send(Message::FileEnd { id });
+        if let Ok(mut g) = status.lock() {
+            *g = format!("已发送 {}（{:.1} MB）", name, size as f64 / 1_048_576.0);
+        }
+    });
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "rc-viewer", about = "璇璇 viewer (hole-punching edition)")]
@@ -48,6 +149,10 @@ struct ViewerWindowApp {
     texture: Option<TextureHandle>,
     video_size: (u32, u32),
     last_norm_pos: (f64, f64),
+    clipboard: Arc<Mutex<Option<clipboard::ClipboardSync>>>,
+    last_clipboard_poll: Instant,
+    had_focus: bool,
+    transfer_status: Arc<Mutex<String>>,
 }
 
 impl eframe::App for ViewerWindowApp {
@@ -60,6 +165,47 @@ impl eframe::App for ViewerWindowApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
+
+        // Clipboard sync: only upload local clipboard changes while the viewer window has
+        // focus, and rebaseline on focus regain so background clipboard content is never sent.
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.had_focus {
+            if let Ok(mut guard) = self.clipboard.lock() {
+                if let Some(cs) = guard.as_mut() {
+                    let _ = cs.rebaseline();
+                }
+            }
+        }
+        self.had_focus = focused;
+        if focused && self.last_clipboard_poll.elapsed() >= Duration::from_millis(250) {
+            self.last_clipboard_poll = Instant::now();
+            let update = self
+                .clipboard
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.as_mut().and_then(|cs| cs.poll().ok().flatten()));
+            if let Some(update) = update {
+                let _ = self.out_tx.send(Message::ClipboardUpdate(update));
+            }
+        }
+
+        // File transfer: dropping files onto the viewer window sends them to the remote host.
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        for path in dropped {
+            send_file_to_remote(&self.out_tx, &self.transfer_status, path);
+        }
+
+        let status_text = self
+            .transfer_status
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
 
         let mut latest: Option<FrameUpdate> = None;
         while let Ok(f) = self.frame_rx.try_recv() {
@@ -97,6 +243,16 @@ impl eframe::App for ViewerWindowApp {
                         "正在等待画面…",
                         egui::FontId::proportional(15.0),
                         Color32::from_gray(180),
+                    );
+                }
+
+                if !status_text.is_empty() {
+                    ui.painter().text(
+                        egui::pos2(avail.left() + 12.0, avail.top() + 12.0),
+                        egui::Align2::LEFT_TOP,
+                        &status_text,
+                        egui::FontId::proportional(13.0),
+                        Color32::from_rgb(225, 230, 238),
                     );
                 }
 
@@ -232,6 +388,8 @@ fn main() -> anyhow::Result<()> {
     let (frame_tx, frame_rx) = mpsc::channel::<FrameUpdate>();
     let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let clip_sync = Arc::new(Mutex::new(clipboard::ClipboardSync::general().ok()));
+    let transfer_status = Arc::new(Mutex::new(String::new()));
 
     if cli.control_stdin {
         spawn_stdin_watcher(shutdown_tx.clone());
@@ -239,6 +397,8 @@ fn main() -> anyhow::Result<()> {
 
     let net_shutdown_tx = shutdown_tx.clone();
     let mut net_shutdown_rx = shutdown_rx.clone();
+    let net_clip = clip_sync.clone();
+    let net_status = transfer_status.clone();
     rt.spawn(async move {
         let (mut reader, mut writer) = tokio::io::split(stream);
         let writer_task = tokio::spawn(async move {
@@ -309,6 +469,22 @@ fn main() -> anyhow::Result<()> {
                             }
                         }
                         Message::Bye => break,
+                        Message::ClipboardUpdate(cb) => {
+                            if let Ok(mut guard) = net_clip.lock() {
+                                if let Some(cs) = guard.as_mut() {
+                                    let _ = cs.apply(&cb);
+                                }
+                            }
+                        }
+                        Message::FileReceived { ok, message, .. } => {
+                            if let Ok(mut g) = net_status.lock() {
+                                *g = if ok {
+                                    format!("对方已收到：{message}")
+                                } else {
+                                    format!("发送失败：{message}")
+                                };
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -328,6 +504,8 @@ fn main() -> anyhow::Result<()> {
     };
     let title = format!("璇璇 · {code}");
     let app_name = title.clone();
+    let app_clip = clip_sync.clone();
+    let app_status = transfer_status.clone();
     let _ = eframe::run_native(
         &app_name,
         options,
@@ -342,6 +520,10 @@ fn main() -> anyhow::Result<()> {
                 texture: None,
                 video_size: (1280, 720),
                 last_norm_pos: (0.5, 0.5),
+                clipboard: app_clip,
+                last_clipboard_poll: Instant::now(),
+                had_focus: false,
+                transfer_status: app_status,
             }))
         }),
     );

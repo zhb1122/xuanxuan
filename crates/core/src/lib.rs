@@ -12,7 +12,9 @@ use std::fmt;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
+pub const MAX_FILE_CHUNK: usize = 1024 * 1024;
 pub const DISPLAY_CAPABILITY: &str = "display-switch-v1";
+pub const FILE_TRANSFER_CAPABILITY: &str = "file-transfer-v1";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -28,6 +30,11 @@ pub enum Message {
     DisplayChanged { display_id: u32, width: u32, height: u32, epoch: u64 },
     DisplaySwitchRejected { display_id: u32, reason: String },
     Gesture(TouchpadGesture),
+    FileBegin { id: u32, name: String, size: u64 },
+    FileChunk { id: u32, #[serde(with = "serde_bytes")] data: Vec<u8> },
+    FileEnd { id: u32 },
+    FileCancel { id: u32, reason: String },
+    FileReceived { id: u32, ok: bool, message: String },
     Bye,
 }
 
@@ -306,6 +313,11 @@ pub fn encode(msg: &Message) -> Result<Vec<u8>, CoreError> {
     if let Message::ClipboardUpdate(update) = msg {
         update.validate().map_err(CoreError::InvalidClipboard)?;
     }
+    if let Message::FileChunk { data, .. } = msg {
+        if data.len() > MAX_FILE_CHUNK {
+            return Err(CoreError::FrameTooLarge(data.len()));
+        }
+    }
     let payload = serde_json::to_vec(msg)?;
     if payload.is_empty() || payload.len() > MAX_FRAME {
         return Err(CoreError::FrameTooLarge(payload.len()));
@@ -338,6 +350,11 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Message,
     let msg: Message = serde_json::from_slice(&payload)?;
     if let Message::ClipboardUpdate(update) = &msg {
         update.validate().map_err(CoreError::InvalidClipboard)?;
+    }
+    if let Message::FileChunk { data, .. } = &msg {
+        if data.len() > MAX_FILE_CHUNK {
+            return Err(CoreError::FrameTooLarge(data.len()));
+        }
     }
     Ok(msg)
 }
