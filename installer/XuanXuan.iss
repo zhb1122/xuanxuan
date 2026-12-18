@@ -1,5 +1,5 @@
 #define MyAppName "璇璇"
-#define MyAppVersion "0.1.1"
+#define MyAppVersion "0.1.2"
 #define MyAppPublisher "璇璇"
 #define MyAppExeName "rc-gui.exe"
 
@@ -13,7 +13,7 @@ DefaultGroupName=璇璇
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-OutputDir=D:\ddremote-build\installer\out
+OutputDir=installer\out
 OutputBaseFilename=XuanXuan-Setup
 Compression=lzma2/max
 SolidCompression=yes
@@ -23,6 +23,7 @@ CloseApplications=force
 RestartApplications=no
 UninstallDisplayIcon={app}\rc-gui.exe
 UninstallDisplayName=璇璇
+SetupIconFile=..\assets\icon.ico
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -36,9 +37,9 @@ Type: files; Name: "{autoprograms}\DDRemote.lnk"
 Type: files; Name: "{autoprograms}\DDRemote\*"
 
 [Files]
-Source: "D:\ddremote-build\pkg\*"; Excludes: "wg\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "D:\ddremote-build\pkg\wg\wireguard-amd64-1.1.1.msi"; DestDir: "{tmp}"; Flags: deleteafterinstall
-Source: "D:\ddremote-build\pkg\wg\setup-wg.ps1"; DestDir: "{tmp}"; Flags: deleteafterinstall
+Source: "dist\*"; Excludes: "wg\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "dist\wg\wireguard-amd64-1.1.1.msi"; DestDir: "{tmp}"; Flags: deleteafterinstall
+Source: "dist\wg\setup-wg.ps1"; DestDir: "{tmp}"; Flags: deleteafterinstall
 
 [Icons]
 Name: "{autoprograms}\璇璇"; Filename: "{app}\rc-gui.exe"

@@ -498,6 +498,11 @@ fn main() -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(format!("璇璇 · {code}"))
+            .with_icon(std::sync::Arc::new(egui::IconData {
+                rgba: include_bytes!("../../../assets/icon_128.rgba").to_vec(),
+                width: 128,
+                height: 128,
+            }))
             .with_inner_size([1120.0, 720.0])
             .with_min_inner_size([640.0, 400.0]),
         ..Default::default()
