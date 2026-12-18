@@ -72,10 +72,76 @@ fn build_client() -> Result<reqwest::Client, String> {
 }
 
 /// Returns `Ok(Some(info))` when the latest GitHub release is newer than `current_version`.
+///
+/// Uses the public `releases/latest` redirect first (no GitHub API rate limit), falling back
+/// to the REST API only if that fails.
 pub async fn check_latest_update(current_version: &str) -> Result<Option<UpdateInfo>, String> {
     let Some(current) = parse_version(current_version) else {
         return Err("当前版本号无效".to_string());
     };
+    let info = match check_via_redirect().await {
+        Ok(info) => info,
+        Err(redirect_err) => check_via_api().await.map_err(|api_err| format!("{redirect_err}；{api_err}"))?,
+    };
+    let Some(info) = info else {
+        return Ok(None);
+    };
+    let Some(latest) = parse_version(&info.version) else {
+        return Ok(None);
+    };
+    if latest <= current {
+        return Ok(None);
+    }
+    Ok(Some(info))
+}
+
+/// Resolve the latest release tag from `github.com/<repo>/releases/latest` without following
+/// redirects and without touching the rate-limited REST API.
+async fn check_via_redirect() -> Result<Option<UpdateInfo>, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent(concat!("xuanxuan-updater/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| "更新客户端初始化失败".to_string())?;
+    let url = format!("https://github.com/{UPDATE_REPO}/releases/latest");
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| "无法连接更新服务器".to_string())?;
+    let status = response.status().as_u16();
+    if status == 404 {
+        return Err("尚未发布任何版本".to_string());
+    }
+    let location = response
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let Some((_, tag)) = location.rsplit_once("/releases/tag/") else {
+        return Err(format!("更新地址异常（HTTP {status}）"));
+    };
+    let tag = tag.split(['?', '#', '/']).next().unwrap_or("").trim().to_string();
+    if tag.is_empty() {
+        return Err("更新地址异常".to_string());
+    }
+    let version = tag.trim_start_matches(['v', 'V']).to_string();
+    let download_url = format!(
+        "https://github.com/{UPDATE_REPO}/releases/download/{tag}/XuanXuan-Setup.exe"
+    );
+    let html_url = format!("https://github.com/{UPDATE_REPO}/releases/tag/{tag}");
+    Ok(Some(UpdateInfo {
+        version,
+        tag,
+        download_url,
+        html_url,
+        notes: String::new(),
+    }))
+}
+
+async fn check_via_api() -> Result<Option<UpdateInfo>, String> {
     let client = build_client()?;
     let url = format!("https://api.github.com/repos/{UPDATE_REPO}/releases/latest");
     let response = client
@@ -95,12 +161,6 @@ pub async fn check_latest_update(current_version: &str) -> Result<Option<UpdateI
         .await
         .map_err(|_| "更新信息解析失败".to_string())?;
     if release.draft || release.prerelease {
-        return Ok(None);
-    }
-    let Some(latest) = parse_version(&release.tag_name) else {
-        return Ok(None);
-    };
-    if latest <= current {
         return Ok(None);
     }
     let lower = |name: &str| name.to_ascii_lowercase();

@@ -1,5 +1,5 @@
 #define MyAppName "璇璇"
-#define MyAppVersion "0.2.0"
+#define MyAppVersion "0.2.1"
 #define MyAppPublisher "璇璇"
 #define MyAppExeName "rc-gui.exe"
 
