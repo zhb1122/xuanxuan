@@ -50,7 +50,7 @@ try {
     if (-not $r.address -or -not $r.server_public_key -or -not $r.endpoint) { throw 'unexpected register response' }
     Write-Log "registered address=$($r.address) endpoint=$($r.endpoint)"
 
-    $conf = "[Interface]`nPrivateKey = $priv`nAddress = $($r.address)`n`n[Peer]`nPublicKey = $($r.server_public_key)`nEndpoint = $($r.endpoint)`nAllowedIPs = 10.0.0.0/24`nPersistentKeepalive = 25`n"
+    $conf = "[Interface]`nPrivateKey = $priv`nAddress = $($r.address)`n`n[Peer]`nPublicKey = $($r.server_public_key)`nEndpoint = $($r.endpoint)`nAllowedIPs = 10.88.88.0/24`nPersistentKeepalive = 25`n"
     $confPath = Join-Path $logDir 'ddremote.conf'
     [IO.File]::WriteAllText($confPath, $conf, (New-Object System.Text.UTF8Encoding($false)))
     Write-Log "wrote $confPath"

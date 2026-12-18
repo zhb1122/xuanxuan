@@ -295,6 +295,7 @@ pub fn gather_host_candidates(port: u16, include_loopback: bool) -> Vec<IceCandi
         for probe in [
             "192.168.1.1:9",
             "10.0.0.1:9",
+            "10.88.88.1:9",
             "172.16.0.1:9",
             "223.5.5.5:80",
         ] {
