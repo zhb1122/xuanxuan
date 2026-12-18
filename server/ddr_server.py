@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""璇璇 self-hosted rendezvous server.
+"""DDRemote self-hosted rendezvous server.
 
 What it does, and nothing else:
   * registers devices (a nine-digit device ID and a hashed access code);
@@ -186,14 +186,18 @@ class Session:
     claimed: bool = False
     udp_host: dict | None = None
     udp_viewer: dict | None = None
+    relay_conns: dict = field(default_factory=dict)
+    relay_event: object | None = None
+    relay_active: bool = False
 
 
 class State:
-    def __init__(self, state_dir: Path, enrollment_key: str, public_host: str, stun_port: int):
+    def __init__(self, state_dir: Path, enrollment_key: str, public_host: str, stun_port: int, relay_port: int = 0):
         self.store = Store(state_dir / "devices.db")
         self.enrollment_key = enrollment_key
         self.public_host = public_host
         self.stun_port = stun_port
+        self.relay_port = relay_port
         self.sessions: dict[str, Session] = {}
         self.online: dict[str, float] = {}
         self.accept_code: dict[str, bool] = {}
@@ -246,7 +250,8 @@ class State:
     def expire(self) -> None:
         now = time.monotonic()
         for sid in [s.session_id for s in self.sessions.values()
-                    if now - s.created_at >= (SESSION_TTL if s.claimed else WAITING_TTL)]:
+                    if not s.relay_active
+                    and now - s.created_at >= (SESSION_TTL if s.claimed else WAITING_TTL)]:
             del self.sessions[sid]
 
 
@@ -290,7 +295,14 @@ async def stun_servers(request: web.Request) -> web.Response:
     if not host:
         return web.json_response({"servers": []})
     shown = f"[{host}]" if ":" in host else host
-    return web.json_response({"servers": [f"{shown}:{state.stun_port}"]})
+    servers = [f"{shown}:{state.stun_port}"]
+    servers += [
+        "stun.miwifi.com:3478",
+        "stun.chat.bilibili.com:3478",
+        "stun.cloudflare.com:3478",
+        "stun.l.google.com:19302",
+    ]
+    return web.json_response({"servers": servers})
 
 
 async def register(request: web.Request) -> web.Response:
@@ -396,7 +408,7 @@ async def pending(request: web.Request) -> web.Response:
         if session.device_code == device["device_code"] and not session.claimed:
             session.claimed = True
             tickets.append({"session_id": session.session_id, "host_token": session.host_token,
-                            "udp_control": True, "relay": False})
+                            "udp_control": True, "relay": True, "relay_port": state.relay_port})
     return web.json_response(tickets)
 
 
@@ -437,12 +449,14 @@ async def create_session(request: web.Request) -> web.Response:
         return error(429, "session capacity reached")
     session = Session(secrets.token_urlsafe(24), code, secrets.token_urlsafe(32), secrets.token_urlsafe(32))
     state.sessions[session.session_id] = session
+    print(f"[ddr] create_session sid={session.session_id[:6]} device={code} viewer_ip={request.remote}", flush=True)
     return web.json_response({
         "session_id": session.session_id,
         "viewer_token": session.viewer_token,
         "certificate": device["certificate"],
         "udp_control": True,
-        "relay": False,
+        "relay": True,
+        "relay_port": state.relay_port,
     }, status=201)
 
 
@@ -474,6 +488,7 @@ async def post_udp(request: web.Request) -> web.Response:
     except ValueError:
         return error(400, "invalid udp offer")
     setattr(session, f"udp_{role}", {"candidates": clean, "token": token})
+    print(f"[ddr] udp_offer sid={session.session_id[:6]} role={role} ip={request.remote} candidates={clean}", flush=True)
     return web.json_response({"ok": True})
 
 
@@ -497,6 +512,7 @@ class StunProtocol(asyncio.DatagramProtocol):
         self.transport = transport
 
     def datagram_received(self, data: bytes, addr) -> None:
+        print(f"[ddr-stun] query from {addr[0]}:{addr[1]}", flush=True)
         reply = stun_reply(data, addr[0], addr[1])
         if reply is not None:
             self.transport.sendto(reply, addr)
@@ -524,6 +540,119 @@ def stun_reply(data: bytes, ip: str, port: int) -> bytes | None:
     return struct.pack("!HHI", 0x0101, len(attr), StunProtocol.MAGIC) + txid + attr
 
 
+WG_PUB_RE = re.compile(r"^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$")
+
+
+async def wg_register(request: web.Request) -> web.Response:
+    """Register a WireGuard client public key and hand back its tunnel config details."""
+    state = request.app[STATE]
+    if not hmac.compare_digest(bearer(request).encode(), state.enrollment_key.encode()):
+        return error(401, "not authorized")
+    if not state.allowed([(f"wg:{rate_key(request.remote or '')}", 20)]):
+        return error(429, "too many registrations")
+    data = await body(request)
+    pub = data.get("public_key")
+    name = data.get("name") if isinstance(data.get("name"), str) else "pc"
+    if not isinstance(pub, str) or not WG_PUB_RE.match(pub):
+        return error(400, "invalid public key")
+    name = re.sub(r"[^A-Za-z0-9._-]", "", name)[:32] or "pc"
+    proc = await asyncio.create_subprocess_exec(
+        "/usr/local/bin/wg-peer.py", "add", name, pub,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    out, _err = await proc.communicate()
+    if proc.returncode != 0:
+        print(f"[ddr] wg_register failed rc={proc.returncode} err={_err.decode(errors='replace')[:300]}", flush=True)
+        return error(500, "wg peer registration failed")
+    try:
+        result = json.loads(out.decode())
+    except ValueError:
+        return error(500, "wg peer registration failed")
+    return web.json_response(result, status=201)
+
+
+
+async def handle_relay(reader, writer, state: "State") -> None:
+    """Pair the host and viewer of one session on the TLS relay and pipe bytes both ways."""
+    try:
+        sid_line = await asyncio.wait_for(reader.readline(), 10.0)
+        tok_line = await asyncio.wait_for(reader.readline(), 10.0)
+    except Exception:
+        try:
+            writer.close()
+        except Exception:
+            pass
+        return
+    sid = sid_line.decode("utf-8", "replace").strip()
+    tok = tok_line.decode("utf-8", "replace").strip()
+    state.expire()
+    session = state.sessions.get(sid)
+    role = None
+    if session is not None and tok:
+        if hmac.compare_digest(tok.encode(), session.host_token.encode()):
+            role = "host"
+        elif hmac.compare_digest(tok.encode(), session.viewer_token.encode()):
+            role = "viewer"
+    if session is None or role is None:
+        try:
+            writer.close()
+        except Exception:
+            pass
+        return
+    if role in session.relay_conns:
+        try:
+            writer.close()
+        except Exception:
+            pass
+        return
+    session.relay_conns[role] = (reader, writer)
+    session.relay_active = True
+    print(f"[ddr-relay] {role} connected sid={sid[:6]} peers={len(session.relay_conns)}", flush=True)
+    if len(session.relay_conns) == 2:
+        if session.relay_event is not None:
+            session.relay_event.set()
+    else:
+        session.relay_event = asyncio.Event()
+        try:
+            await asyncio.wait_for(session.relay_event.wait(), 30.0)
+        except asyncio.TimeoutError:
+            session.relay_conns.pop(role, None)
+            try:
+                writer.close()
+            except Exception:
+                pass
+            return
+    peer_role = "viewer" if role == "host" else "host"
+    peer = session.relay_conns.get(peer_role)
+    mine = session.relay_conns.get(role)
+    if peer is None or mine is None:
+        try:
+            writer.close()
+        except Exception:
+            pass
+        return
+    peer_writer = peer[1]
+    try:
+        while True:
+            data = await reader.read(65536)
+            if not data:
+                break
+            peer_writer.write(data)
+            await peer_writer.drain()
+    except Exception:
+        pass
+    finally:
+        try:
+            peer_writer.close()
+        except Exception:
+            pass
+        if session.relay_conns.get(role, (None, None))[0] is reader:
+            session.relay_conns.pop(role, None)
+        try:
+            writer.close()
+        except Exception:
+            pass
+
+
 def create_app(state: State) -> web.Application:
     app = web.Application(client_max_size=MAX_BODY)
     app[STATE] = state
@@ -535,6 +664,7 @@ def create_app(state: State) -> web.Application:
     app.add_routes([
         web.get("/healthz", health),
         web.get("/v1/stun", stun_servers),
+        web.post("/v1/wg/register", wg_register),
         web.post("/v1/devices", register),
         web.post("/v1/heartbeat", heartbeat),
         web.post("/v1/presence", presence),
@@ -551,12 +681,13 @@ def create_app(state: State) -> web.Application:
 async def serve() -> None:
     port = int(os.environ.get("DDR_PORT", "21118"))
     stun_port = int(os.environ.get("DDR_STUN_PORT", "3478"))
+    relay_port = int(os.environ.get("DDR_RELAY_PORT", "8090"))
     bind = os.environ.get("DDR_BIND", "0.0.0.0")
     key = os.environ.get("DDR_ENROLLMENT_KEY", "")
     if len(key) < 16:
         raise SystemExit("DDR_ENROLLMENT_KEY must be at least 16 characters")
     state = State(Path(os.environ.get("DDR_STATE_DIR", "state")), key,
-                  os.environ.get("DDR_PUBLIC_HOST", "").strip(), stun_port)
+                  os.environ.get("DDR_PUBLIC_HOST", "").strip(), stun_port, relay_port)
     tls = None
     cert, tls_key = os.environ.get("DDR_TLS_CERT"), os.environ.get("DDR_TLS_KEY")
     if cert and tls_key:
@@ -580,6 +711,11 @@ async def serve() -> None:
     await runner.setup()
     await web.TCPSite(runner, bind, port, ssl_context=tls).start()
     print(f"璇璇 server {VERSION} on {'https' if tls else 'http'}://{bind}:{port}, STUN udp/{stun_port}")
+    if tls is not None and relay_port > 0:
+        async def _relay_client(reader, writer):
+            await handle_relay(reader, writer, state)
+        await asyncio.start_server(_relay_client, bind, relay_port, ssl=tls)
+        print(f"relay on tls://{bind}:{relay_port}")
     while True:
         await asyncio.sleep(30)
         state.expire()

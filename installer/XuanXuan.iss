@@ -1,5 +1,5 @@
 #define MyAppName "璇璇"
-#define MyAppVersion "0.1.3"
+#define MyAppVersion "0.2.0"
 #define MyAppPublisher "璇璇"
 #define MyAppExeName "rc-gui.exe"
 
@@ -38,17 +38,14 @@ Type: files; Name: "{autoprograms}\DDRemote\*"
 
 [Files]
 Source: "dist\*"; Excludes: "wg\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "dist\wg\wireguard-amd64-1.1.1.msi"; DestDir: "{tmp}"; Flags: deleteafterinstall
-Source: "dist\wg\setup-wg.ps1"; DestDir: "{tmp}"; Flags: deleteafterinstall
 
 [Icons]
 Name: "{autoprograms}\璇璇"; Filename: "{app}\rc-gui.exe"
 Name: "{autodesktop}\璇璇"; Filename: "{app}\rc-gui.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "msiexec.exe"; Parameters: "/i ""{tmp}\wireguard-amd64-1.1.1.msi"" /qn /norestart"; StatusMsg: "Installing WireGuard..."; Flags: waituntilterminated runhidden
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{tmp}\setup-wg.ps1"" ""{app}"""; StatusMsg: "Registering and activating WireGuard tunnel..."; Flags: waituntilterminated runhidden
+Filename: "{pf}\WireGuard\wireguard.exe"; Parameters: "/uninstalltunnelservice ddremote"; Flags: runhidden waituntilterminated skipifdoesntexist
 Filename: "{app}\rc-gui.exe"; Description: "Launch 璇璇"; Flags: nowait postinstall
 
 [UninstallRun]
-Filename: "{pf}\WireGuard\wireguard.exe"; Parameters: "/uninstalltunnelservice ddremote"; RunOnceId: "RemoveWgTunnel"; Flags: runhidden waituntilterminated
+Filename: "{pf}\WireGuard\wireguard.exe"; Parameters: "/uninstalltunnelservice ddremote"; RunOnceId: "RemoveWgTunnel"; Flags: runhidden waituntilterminated skipifdoesntexist

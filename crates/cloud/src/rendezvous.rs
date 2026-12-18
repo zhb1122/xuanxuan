@@ -141,9 +141,12 @@ pub struct PendingSession {
     /// channel may come over QUIC on a punched path (udp_control.rs).
     #[serde(default)]
     pub udp_control: bool,
-    /// False when the coordinator has no relay (a self-hosted one): direct paths only.
+    /// Whether the coordinator offers a TLS relay fallback (`relay_port`).
     #[serde(default = "default_true_bool")]
     pub relay: bool,
+    /// TCP port of the coordinator's TLS relay, when offered.
+    #[serde(default)]
+    pub relay_port: Option<u16>,
 }
 
 #[derive(Deserialize)]
@@ -151,6 +154,10 @@ struct ViewerSession {
     session_id: String,
     viewer_token: String,
     certificate: String,
+    #[serde(default = "default_true_bool")]
+    relay: bool,
+    #[serde(default)]
+    relay_port: Option<u16>,
 }
 
 static OVERRIDE_STATE_DIR: std::sync::OnceLock<std::sync::RwLock<Option<PathBuf>>> =
@@ -1824,6 +1831,65 @@ async fn gather_udp_control(
     crate::udp_control::gather(&refs).await
 }
 
+/// Open a TLS stream to the coordinator's relay port and authenticate as this session's role.
+async fn relay_connect(
+    server_url: &str,
+    ca: Option<&str>,
+    session_id: &str,
+    role_token: &str,
+    relay_port: u16,
+) -> Result<BoxStream, CloudError> {
+    use tokio::io::AsyncWriteExt;
+    let url = validate_server_url(server_url)?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| "云服务地址缺少主机名".to_string())?
+        .trim_matches(['[', ']'])
+        .to_string();
+    ensure_rustls_crypto_provider();
+    let pem = ca.ok_or_else(|| "中继连接需要服务器 CA 证书".to_string())?;
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in parse_pem_certificates(pem)? {
+        roots
+            .add(CertificateDer::from(cert))
+            .map_err(|_| "中继证书无效".to_string())?;
+    }
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| format!("TLS 协议配置失败：{e}"))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let tcp = tokio::time::timeout(
+        Duration::from_secs(8),
+        tokio::net::TcpStream::connect((host.as_str(), relay_port)),
+    )
+    .await
+    .map_err(|_| "连接中继服务器超时".to_string())?
+    .map_err(|_| "无法连接中继服务器".to_string())?;
+    let server_name = rustls::pki_types::ServerName::try_from(host)
+        .map_err(|_| "中继服务器地址无效".to_string())?;
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(8),
+        connector.connect(server_name, tcp),
+    )
+    .await
+    .map_err(|_| "中继 TLS 握手超时".to_string())?
+    .map_err(|_| "中继 TLS 握手失败".to_string())?;
+    let handshake = format!("{session_id}\n{role_token}\n");
+    stream
+        .write_all(handshake.as_bytes())
+        .await
+        .map_err(|_| "中继握手发送失败".to_string())?;
+    stream
+        .flush()
+        .await
+        .map_err(|_| "中继握手发送失败".to_string())?;
+    Ok(Box::new(stream))
+}
+
 async fn host_udp_control(
     identity: &DeviceIdentity,
     session: &PendingSession,
@@ -1878,6 +1944,8 @@ pub enum RelaySession {}
 enum SelectedPath {
     /// QUIC on a punched UDP path (udp_control.rs).
     Udp(SocketAddr),
+    /// TLS stream relayed by the coordinator (shown as host:port).
+    Relay(String),
 }
 
 async fn open_host_stream_inner(
@@ -1886,6 +1954,33 @@ async fn open_host_stream_inner(
     policy: NatPolicy,
 ) -> Result<(BoxStream, SelectedPath), CloudError> {
     let _ = policy;
+    if session.relay {
+        if let Some(port) = session.relay_port {
+            let ca = identity.ca_certificate_pem.as_deref();
+            match relay_connect(
+                &identity.server_url,
+                ca,
+                &session.session_id,
+                &session.host_token,
+                port,
+            )
+            .await
+            {
+                Ok(stream) => {
+                    let host = validate_server_url(&identity.server_url)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_string))
+                        .unwrap_or_default();
+                    let label = format!("{host}:{port}");
+                    println!("REMOTECRAFT_PATH relay {label}");
+                    return Ok((stream, SelectedPath::Relay(label)));
+                }
+                Err(err) => {
+                    tracing::warn!("relay connect failed, falling back to udp punch: {err}");
+                }
+            }
+        }
+    }
     host_udp_control(identity, session).await
 }
 
@@ -1904,6 +1999,7 @@ pub async fn open_host_stream_with_peer(
     let (stream, path) = open_host_stream_inner(identity, session, NatPolicy::from_env()).await?;
     Ok(match path {
         SelectedPath::Udp(addr) => (stream, Some(addr), None),
+        SelectedPath::Relay(_) => (stream, None, None),
     })
 }
 
@@ -1969,6 +2065,32 @@ async fn open_viewer_stream_with_auth(
     verify_or_record_known_host(state_dir, &settings.server_url, &code, &certificate)?;
 
     let _ = (policy, config);
+    if session.relay {
+        if let Some(port) = session.relay_port {
+            match relay_connect(
+                &settings.server_url,
+                settings.ca_certificate_pem.as_deref(),
+                &session.session_id,
+                &session.viewer_token,
+                port,
+            )
+            .await
+            {
+                Ok(stream) => {
+                    let host = validate_server_url(&settings.server_url)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_string))
+                        .unwrap_or_default();
+                    let label = format!("{host}:{port}");
+                    emit_stdout_telemetry(format_args!("REMOTECRAFT_PATH relay {label}"));
+                    return Ok((stream, SelectedPath::Relay(label)));
+                }
+                Err(err) => {
+                    tracing::warn!("relay connect failed, falling back to udp punch: {err}");
+                }
+            }
+        }
+    }
     viewer_udp_control(settings, &session.session_id, &session.viewer_token, &certificate).await
     }
     
@@ -1992,6 +2114,7 @@ pub async fn open_viewer_stream_with_peer(
             .await?;
     Ok(match path {
         SelectedPath::Udp(addr) => (stream, Some(addr), None),
+        SelectedPath::Relay(_) => (stream, None, None),
     })
 }
 
