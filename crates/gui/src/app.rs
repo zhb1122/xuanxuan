@@ -10,6 +10,8 @@ use crate::i18n::{
 };
 use crate::session::{ConnectConfig, ManagedSession, SessionState, ViewerEvent, ViewerProcess};
 use crate::theme::*;
+use crate::updater::{UpdateStatus, Updater};
+use remotecraft_cloud::update::UPDATE_PAGE;
 use egui::{
     epaint::Shadow, Align, Area, CentralPanel, Color32, Context, CursorIcon, Frame, Id, Key,
     Layout, Margin, Order, Pos2, Rect, RichText, Rounding, ScrollArea, Sense, SidePanel, TextEdit,
@@ -79,6 +81,7 @@ pub struct RemoteCraftApp {
     perm_cache: Option<(Instant, bool, bool)>,
     dismissed_recent: Vec<String>,
     connect_notice: Option<ConnectStatusCard>,
+    updater: Updater,
 }
 
 impl RemoteCraftApp {
@@ -107,7 +110,7 @@ impl RemoteCraftApp {
         let mut cloud = CloudPanel::new();
         cloud.set_language(ui_prefs.language);
 
-        Self {
+        let app = Self {
             state_dir,
             lang: ui_prefs.language,
             devices,
@@ -135,7 +138,12 @@ impl RemoteCraftApp {
             perm_cache: None,
             dismissed_recent: ui_prefs.dismissed_recent,
             connect_notice: None,
+            updater: Updater::new(),
+        };
+        if !cfg!(test) {
+            app.updater.start_check(env!("CARGO_PKG_VERSION"));
         }
+        app
     }
 
     pub fn set_language(&mut self, lang: UiLanguage) {
@@ -826,6 +834,59 @@ impl RemoteCraftApp {
                     });
                     if clear_ui_err {
                         self.ui_error = None;
+                    }
+                    ui.add_space(10.0);
+                }
+
+                if matches!(
+                    self.updater.status(),
+                    UpdateStatus::Checking | UpdateStatus::Downloading(_) | UpdateStatus::Installing
+                ) {
+                    ui.ctx().request_repaint_after(Duration::from_millis(400));
+                }
+                if let UpdateStatus::Available(info) = self.updater.status() {
+                    let zh = matches!(self.lang, UiLanguage::ZhCn);
+                    let ja = matches!(self.lang, UiLanguage::JaJp);
+                    let mut do_update = false;
+                    Frame {
+                        fill: p.panel_bg,
+                        rounding: Rounding::same(10.0),
+                        stroke: stroke_px(1.0, p.accent),
+                        inner_margin: Margin::symmetric(12.0, 8.0),
+                        ..Default::default()
+                    }
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(if zh {
+                                    format!("发现新版本 v{}，点击更新", info.version)
+                                } else if ja {
+                                    format!("新バージョン v{} があります", info.version)
+                                } else {
+                                    format!("New version v{} available", info.version)
+                                })
+                                .font(font_medium(p.sz(12.5)))
+                                .color(p.ink_primary),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .button(if zh {
+                                        "立即更新"
+                                    } else if ja {
+                                        "今すぐ更新"
+                                    } else {
+                                        "Update now"
+                                    })
+                                    .clicked()
+                                {
+                                    do_update = true;
+                                }
+                            });
+                        });
+                    });
+                    if do_update {
+                        self.updater.start_install(info);
                     }
                     ui.add_space(10.0);
                 }
@@ -1562,6 +1623,126 @@ impl RemoteCraftApp {
                     .color(p.ink_tertiary),
             );
         });
+
+        // GitHub repository link (no official website).
+        ui.add_space(10.0);
+        panel_card(ui, p, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("GitHub")
+                        .font(font_medium(p.sz(13.5)))
+                        .color(p.ink_primary),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let resp = ui
+                        .add(egui::Label::new(
+                            RichText::new("zhb1122/xuanxuan")
+                                .font(font_medium(p.sz(13.0)))
+                                .color(p.accent),
+                        ).sense(Sense::click()))
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    if resp.clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(UPDATE_PAGE));
+                    }
+                });
+            });
+        });
+
+        // Update check / install section.
+        ui.add_space(10.0);
+        self.render_update_section(ui, p);
+    }
+
+    fn render_update_section(&mut self, ui: &mut Ui, p: &Palette) {
+        let zh = matches!(self.lang, UiLanguage::ZhCn);
+        let ja = matches!(self.lang, UiLanguage::JaJp);
+        let status = self.updater.status();
+        let mut do_check = false;
+        let mut do_install = None;
+        panel_card(ui, p, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(if zh { "软件更新" } else if ja { "ソフトウェア更新" } else { "Software Updates" })
+                        .font(font_medium(p.sz(13.5)))
+                        .color(p.ink_primary),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| match &status {
+                    UpdateStatus::Idle => {
+                        if ui.button(if zh { "检查更新" } else if ja { "更新を確認" } else { "Check for updates" }).clicked() {
+                            do_check = true;
+                        }
+                    }
+                    UpdateStatus::Checking => {
+                        ui.label(RichText::new(if zh { "正在检查更新…" } else if ja { "確認中…" } else { "Checking…" }).color(p.ink_secondary));
+                        ui.ctx().request_repaint_after(Duration::from_millis(300));
+                    }
+                    UpdateStatus::UpToDate => {
+                        ui.label(RichText::new(if zh { "已是最新版本" } else if ja { "最新です" } else { "Up to date" }).color(p.ink_secondary));
+                        if ui.button(if zh { "重新检查" } else if ja { "再確認" } else { "Re-check" }).clicked() {
+                            do_check = true;
+                        }
+                    }
+                    UpdateStatus::Available(info) => {
+                        if ui.button(if zh { "立即更新" } else if ja { "今すぐ更新" } else { "Update now" }).clicked() {
+                            do_install = Some(info.clone());
+                        }
+                        ui.label(
+                            RichText::new(if zh {
+                                format!("发现新版本 v{}", info.version)
+                            } else if ja {
+                                format!("新バージョン v{} があります", info.version)
+                            } else {
+                                format!("New version v{} available", info.version)
+                            })
+                            .color(p.accent),
+                        );
+                    }
+                    UpdateStatus::Downloading(info) => {
+                        ui.label(RichText::new(if zh {
+                            format!("正在下载更新 v{}…", info.version)
+                        } else if ja {
+                            format!("v{} をダウンロード中…", info.version)
+                        } else {
+                            format!("Downloading v{}…", info.version)
+                        }).color(p.ink_secondary));
+                        ui.ctx().request_repaint_after(Duration::from_millis(300));
+                    }
+                    UpdateStatus::Installing => {
+                        ui.label(RichText::new(if zh { "正在安装更新…" } else if ja { "インストール中…" } else { "Installing…" }).color(p.ink_secondary));
+                        ui.ctx().request_repaint_after(Duration::from_millis(300));
+                    }
+                    UpdateStatus::Error(err) => {
+                        if ui.button(if zh { "重试" } else if ja { "再試行" } else { "Retry" }).clicked() {
+                            do_check = true;
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "{}{}",
+                                if zh { "检查失败：" } else if ja { "確認失敗: " } else { "Check failed: " },
+                                err
+                            ))
+                            .color(p.ink_secondary),
+                        );
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "{} v{}",
+                    if zh { "当前版本" } else if ja { "現在のバージョン" } else { "Current version" },
+                    env!("CARGO_PKG_VERSION")
+                ))
+                .font(font_regular(p.sz(12.0)))
+                .color(p.ink_tertiary),
+            );
+        });
+        if do_check {
+            self.updater.start_check(env!("CARGO_PKG_VERSION"));
+        }
+        if let Some(info) = do_install {
+            self.updater.start_install(info);
+        }
     }
 
     pub fn render_access_password_modal(&mut self, ctx: &Context, p: &Palette) {

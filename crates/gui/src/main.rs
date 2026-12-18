@@ -11,6 +11,7 @@ mod icons;
 mod service;
 mod session;
 mod theme;
+mod updater;
 
 #[cfg(target_os = "windows")]
 fn win32_alert_and_log(state_dir: &std::path::Path, detail: &str) {

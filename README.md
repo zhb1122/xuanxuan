@@ -47,3 +47,13 @@ cargo build --release --workspace
 ## 许可证
 
 [GNU Affero General Public License v3.0](LICENSE)
+
+## 发布更新（客户端自动检查更新）
+
+客户端启动时会查询 GitHub 仓库最新 Release（`zhb1122/xuanxuan`），发现新版本时会在界面顶部和「关于」页提示，一键下载安装包并静默覆盖升级。
+
+发布新版本步骤：
+1. 修改 `Cargo.toml` 中 `[workspace.package] version`（例如 `0.1.1`）
+2. `cargo build --release --workspace`
+3. 用 Inno Setup 编译 `installer/XuanXuan.iss`，生成 `installer/out/XuanXuan-Setup.exe`
+4. `gh release create v0.1.1 installer/out/XuanXuan-Setup.exe --title v0.1.1 --notes "更新说明"`
