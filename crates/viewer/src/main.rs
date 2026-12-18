@@ -1,0 +1,350 @@
+//! Baseline desktop viewer (`rc-viewer`) for the UDP hole-punching edition.
+//!
+//! Connects to a nine-digit device ID via the rendezvous server, establishes a direct
+//! QUIC + TLS 1.3 stream over punched UDP, decodes baseline H.264 video frames, and
+//! presents them in a standard `eframe` window without super-resolution or shader sharpening.
+
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
+mod decoder_basic;
+mod keymap_basic;
+
+use clap::Parser;
+use decoder_basic::BasicH264Decoder;
+use egui::{Color32, ColorImage, CentralPanel, Context, Event, PointerButton, Sense, TextureHandle, TextureOptions};
+use keymap_basic::{egui_key_to_vk, fit_aspect_rect, modifiers_mask};
+use remotecraft_cloud::rendezvous::{
+    default_state_dir, load_settings, normalize_device_code, open_viewer_stream_with_peer,
+};
+use remotecraft_core::{read_frame, write_frame, InputEvent, Message};
+use std::io::BufRead;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+#[derive(Parser, Debug)]
+#[command(name = "rc-viewer", about = "璇璇 viewer (hole-punching edition)")]
+struct Cli {
+    #[arg(long)]
+    control_stdin: bool,
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    input: bool,
+    #[arg(value_name = "DEVICE_ID")]
+    target: String,
+}
+
+struct FrameUpdate {
+    width: u32,
+    height: u32,
+    rgb: Vec<u8>,
+}
+
+struct ViewerWindowApp {
+    title_done: bool,
+    window_title: String,
+    allow_input: bool,
+    frame_rx: mpsc::Receiver<FrameUpdate>,
+    out_tx: tokio::sync::mpsc::UnboundedSender<Message>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    texture: Option<TextureHandle>,
+    video_size: (u32, u32),
+    last_norm_pos: (f64, f64),
+}
+
+impl eframe::App for ViewerWindowApp {
+    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        if !self.title_done {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.window_title.clone()));
+            self.title_done = true;
+        }
+        if *self.shutdown_rx.borrow() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+
+        let mut latest: Option<FrameUpdate> = None;
+        while let Ok(f) = self.frame_rx.try_recv() {
+            latest = Some(f);
+        }
+        if let Some(f) = latest {
+            self.video_size = (f.width, f.height);
+            let image = ColorImage::from_rgb([f.width as usize, f.height as usize], &f.rgb);
+            match &mut self.texture {
+                Some(tex) => tex.set(image, TextureOptions::LINEAR),
+                None => {
+                    self.texture = Some(ctx.load_texture("remote_screen", image, TextureOptions::LINEAR));
+                }
+            }
+        }
+
+        CentralPanel::default()
+            .frame(egui::Frame::none().fill(Color32::from_rgb(16, 18, 22)))
+            .show(ctx, |ui| {
+                let avail = ui.max_rect();
+                let resp = ui.allocate_rect(avail, Sense::click_and_drag());
+                let target_rect = fit_aspect_rect(avail, self.video_size.0, self.video_size.1);
+
+                if let Some(ref tex) = self.texture {
+                    ui.painter().image(
+                        tex.id(),
+                        target_rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                } else {
+                    ui.painter().text(
+                        avail.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "正在等待画面…",
+                        egui::FontId::proportional(15.0),
+                        Color32::from_gray(180),
+                    );
+                }
+
+                if self.allow_input && target_rect.width() > 1.0 && target_rect.height() > 1.0 {
+                    self.forward_ui_events(ctx, &resp, target_rect);
+                }
+            });
+
+        ctx.request_repaint_after(Duration::from_millis(16));
+    }
+}
+
+impl ViewerWindowApp {
+    fn forward_ui_events(&mut self, ctx: &Context, _resp: &egui::Response, rect: egui::Rect) {
+        let vw = self.video_size.0.max(1) as f64;
+        let vh = self.video_size.1.max(1) as f64;
+        ctx.input(|i| {
+            if let Some(pos) = i.pointer.latest_pos() {
+                if rect.contains(pos) {
+                    let nx = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0) as f64;
+                    let ny = ((pos.y - rect.min.y) / rect.height()).clamp(0.0, 1.0) as f64;
+                    if (nx - self.last_norm_pos.0).abs() > 0.0005
+                        || (ny - self.last_norm_pos.1).abs() > 0.0005
+                    {
+                        self.last_norm_pos = (nx, ny);
+                        let _ = self
+                            .out_tx
+                            .send(Message::Input(InputEvent::mouse_move(nx * vw, ny * vh)));
+                    }
+                }
+            }
+
+            let (cx, cy) = self.last_norm_pos;
+            for ev in &i.events {
+                match ev {
+                    Event::PointerButton {
+                        button,
+                        pressed,
+                        pos,
+                        ..
+                    } if rect.contains(*pos) => {
+                        let btn = match button {
+                            PointerButton::Primary => 0,
+                            PointerButton::Secondary => 1,
+                            PointerButton::Middle => 2,
+                            _ => continue,
+                        };
+                        let nx = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0) as f64;
+                        let ny = ((pos.y - rect.min.y) / rect.height()).clamp(0.0, 1.0) as f64;
+                        self.last_norm_pos = (nx, ny);
+                        let _ = self.out_tx.send(Message::Input(InputEvent::mouse(
+                            btn,
+                            *pressed,
+                            nx * vw,
+                            ny * vh,
+                        )));
+                    }
+                    Event::MouseWheel { delta, .. } => {
+                        if delta.x.abs() > 0.01 || delta.y.abs() > 0.01 {
+                            let _ = self.out_tx.send(Message::Input(InputEvent::scroll(
+                                delta.y as f64,
+                                delta.x as f64,
+                                cy,
+                            )));
+                        }
+                    }
+                    Event::Key {
+                        key,
+                        pressed,
+                        repeat: false,
+                        modifiers,
+                        ..
+                    } => {
+                        if let Some(vk) = egui_key_to_vk(*key) {
+                            let _ = self.out_tx.send(Message::Input(
+                                InputEvent::key_with_modifiers(
+                                    vk,
+                                    *pressed,
+                                    modifiers_mask(*modifiers),
+                                ),
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let _ = cx;
+        });
+    }
+}
+
+fn spawn_stdin_watcher(shutdown_tx: tokio::sync::watch::Sender<bool>) {
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines().map_while(Result::ok) {
+            if line.trim() == "disconnect" {
+                let _ = shutdown_tx.send(true);
+                return;
+            }
+        }
+        let _ = shutdown_tx.send(true);
+    });
+}
+
+fn main() -> anyhow::Result<()> {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("rc_viewer=info")
+        .try_init();
+    let cli = Cli::parse();
+    let code = normalize_device_code(&cli.target).map_err(anyhow::Error::msg)?;
+    let state_dir = default_state_dir();
+    let settings = load_settings(&state_dir)
+        .map_err(anyhow::Error::msg)?
+        .ok_or_else(|| anyhow::anyhow!("尚未配置打洞服务器（cloud.json）"))?;
+    let password = std::env::var("RC_ACCESS_PASSWORD").unwrap_or_default();
+    if password.trim().is_empty() {
+        anyhow::bail!("缺少连接码");
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+
+    let (stream, peer, _) = rt
+        .block_on(open_viewer_stream_with_peer(&settings, &code, &password))
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    if let Some(addr) = peer {
+        println!("REMOTECRAFT_PATH udp-p2p {addr}");
+    }
+    println!("REMOTECRAFT_EVENT connected");
+
+    let (frame_tx, frame_rx) = mpsc::channel::<FrameUpdate>();
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    if cli.control_stdin {
+        spawn_stdin_watcher(shutdown_tx.clone());
+    }
+
+    let net_shutdown_tx = shutdown_tx.clone();
+    let mut net_shutdown_rx = shutdown_rx.clone();
+    rt.spawn(async move {
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let writer_task = tokio::spawn(async move {
+            let mut ping_tick = tokio::time::interval(Duration::from_secs(5));
+            let mut nonce = 1u64;
+            loop {
+                tokio::select! {
+                    Some(msg) = out_rx.recv() => {
+                        if write_frame(&mut writer, &msg).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ = ping_tick.tick() => {
+                        nonce = nonce.wrapping_add(1);
+                        if write_frame(&mut writer, &Message::Ping { nonce }).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut decoder = match BasicH264Decoder::new() {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("{e}");
+                let _ = net_shutdown_tx.send(true);
+                return;
+            }
+        };
+        let mut first_frame_emitted = false;
+        let mut frames_received = 0u64;
+        let mut bytes_received = 0u64;
+        let mut window_frames = 0u32;
+        let mut stats_mark = Instant::now();
+
+        loop {
+            tokio::select! {
+                _ = net_shutdown_rx.changed() => break,
+                res = read_frame(&mut reader) => {
+                    let Ok(msg) = res else { break; };
+                    match msg {
+                        Message::Hello(h) => {
+                            println!("REMOTECRAFT_CONFIG {} {} 24", h.screen_width, h.screen_height);
+                        }
+                        Message::VideoConfig(cfg) => {
+                            println!("REMOTECRAFT_CONFIG {} {} {}", cfg.width, cfg.height, cfg.fps);
+                        }
+                        Message::VideoFrame(vf) => {
+                            bytes_received += vf.data.len() as u64;
+                            if let Ok(Some((w, h, rgb))) = decoder.decode_to_rgb(&vf.data) {
+                                frames_received += 1;
+                                window_frames += 1;
+                                if !first_frame_emitted {
+                                    first_frame_emitted = true;
+                                    println!("REMOTECRAFT_EVENT first_frame");
+                                }
+                                let _ = frame_tx.send(FrameUpdate { width: w, height: h, rgb });
+                            }
+                            let elapsed = stats_mark.elapsed().as_secs_f64();
+                            if elapsed >= 1.0 {
+                                let fps = window_frames as f64 / elapsed;
+                                println!(
+                                    "REMOTECRAFT_STATS {{\"fps\":{fps:.1},\"frames_received\":{frames_received},\"bytes_received\":{bytes_received}}}"
+                                );
+                                window_frames = 0;
+                                stats_mark = Instant::now();
+                            }
+                        }
+                        Message::Bye => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        writer_task.abort();
+        println!("REMOTECRAFT_EVENT disconnected");
+        let _ = net_shutdown_tx.send(true);
+    });
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(format!("璇璇 · {code}"))
+            .with_inner_size([1120.0, 720.0])
+            .with_min_inner_size([640.0, 400.0]),
+        ..Default::default()
+    };
+    let title = format!("璇璇 · {code}");
+    let app_name = title.clone();
+    let _ = eframe::run_native(
+        &app_name,
+        options,
+        Box::new(move |_cc| {
+            Ok(Box::new(ViewerWindowApp {
+                title_done: false,
+                window_title: title,
+                allow_input: cli.input,
+                frame_rx,
+                out_tx,
+                shutdown_rx,
+                texture: None,
+                video_size: (1280, 720),
+                last_norm_pos: (0.5, 0.5),
+            }))
+        }),
+    );
+    let _ = shutdown_tx.send(true);
+    Ok(())
+}

@@ -1,0 +1,11 @@
+/target/
+/dist/
+/installer/out/
+__pycache__/
+*.py[cod]
+/server/state/
+.DS_Store
+*.log
+*.exe
+*.msi
+cloud.json

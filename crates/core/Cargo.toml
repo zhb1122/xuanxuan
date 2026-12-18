@@ -1,0 +1,20 @@
+[package]
+name = "remotecraft-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+build = "build.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+tokio = { version = "1", features = ["io-util", "net", "rt", "rt-multi-thread", "sync", "macros", "time"] }
+sha2 = "0.10"
+png = "0.17"
+
+[build-dependencies]
+cc = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
