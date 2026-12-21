@@ -94,6 +94,12 @@ pub fn egui_key_to_vk(key: Key) -> Option<u16> {
         Key::F10 => 0x6D,
         Key::F11 => 0x67,
         Key::F12 => 0x6F,
+        // egui reports these as modifier flags, not key events; map them so the
+        // host sees the modifier key down/up as well.
+        Key::Plus => 0x24,
+        Key::Colon => 0x2C,
+        Key::Questionmark => 0x2F,
+        Key::Pipe => 0x2B,
         _ => return None,
     })
 }

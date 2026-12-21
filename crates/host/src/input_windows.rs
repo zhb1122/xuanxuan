@@ -135,7 +135,8 @@ mod imp {
         KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
         MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
         MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
-        MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY, VK_LCONTROL, VK_SPACE,
+        MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
+        VK_LWIN, VK_SPACE,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
@@ -202,11 +203,39 @@ mod imp {
         }
     }
 
-    pub struct WindowsInputBackend;
+    pub struct WindowsInputBackend {
+        modifier_state: std::sync::atomic::AtomicU32,
+    }
 
     impl WindowsInputBackend {
         pub fn new() -> Self {
-            Self
+            Self {
+                modifier_state: std::sync::atomic::AtomicU32::new(0),
+            }
+        }
+
+        /// Sync the remote Windows modifier-key state with the viewer's snapshot.
+        fn sync_modifiers(&self, mask: u32) {
+            use std::sync::atomic::Ordering;
+            let prev = self.modifier_state.swap(mask & 0x0F, Ordering::Relaxed);
+            if prev == (mask & 0x0F) {
+                return;
+            }
+            let pairs = [
+                (0x01, VK_LSHIFT),
+                (0x02, VK_LCONTROL),
+                (0x04, VK_LMENU),
+                (0x08, VK_LWIN),
+            ];
+            let mut batch = Vec::with_capacity(8);
+            for (bit, vk) in pairs {
+                let was = prev & bit != 0;
+                let now = mask & bit != 0;
+                if was != now {
+                    batch.push(Self::make_key_input(vk, now));
+                }
+            }
+            Self::send_inputs(&batch);
         }
 
         fn normalize_virtual_desk(x: f64, y: f64, width: u32, height: u32, display_id: u32) -> Option<(i32, i32)> {
@@ -309,6 +338,9 @@ mod imp {
                 return;
             }
             match ev.kind {
+                InputKind::Modifiers => {
+                    self.sync_modifiers(ev.x as u32);
+                }
                 InputKind::MouseMove => {
                     if let Some((abs_x, abs_y)) =
                         Self::normalize_virtual_desk(ev.x, ev.y, width, height, display_id)
@@ -353,6 +385,10 @@ mod imp {
                     Self::send_inputs(&batch);
                 }
                 InputKind::KeyDown | InputKind::KeyUp => {
+                    // Keep the remote modifier state in lockstep with the snapshot carried
+                    // on every key event, so Ctrl/Shift/Alt/Win combos work reliably even
+                    // if a separate modifier event was missed.
+                    self.sync_modifiers(ev.modifiers);
                     if let Some(vk) = macos_keycode_to_windows_vk(u32::from(ev.key_code)) {
                         let input =
                             Self::make_key_input(VIRTUAL_KEY(vk), ev.kind == InputKind::KeyDown);

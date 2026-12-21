@@ -819,7 +819,7 @@ impl ParticipantInputs {
                     self.held_buttons[ev.button as usize] = false;
                 }
             }
-            InputKind::MouseMove | InputKind::Scroll => {}
+            InputKind::MouseMove | InputKind::Scroll | InputKind::Modifiers => {}
         }
         true
     }

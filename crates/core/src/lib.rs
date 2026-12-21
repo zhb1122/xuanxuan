@@ -118,6 +118,10 @@ pub struct InputEvent {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InputKind {
+    /// Pure modifier-key state change; `x` carries the modifier bitmask
+    /// (0x01 shift, 0x02 ctrl, 0x04 alt, 0x08 win/command).
+    #[serde(rename = "modifiers")]
+    Modifiers,
     #[serde(rename = "mouse_move")]
     MouseMove,
     #[serde(rename = "mouse_down")]
@@ -175,6 +179,21 @@ impl InputEvent {
             scroll_delta_y: delta_y,
             key_code: 0,
             modifiers: 0,
+            display_epoch: 0,
+        }
+    }
+
+    /// Modifier-key state snapshot (see `InputKind::Modifiers`).
+    pub fn modifiers(mask: u32) -> Self {
+        Self {
+            kind: InputKind::Modifiers,
+            x: f64::from(mask),
+            y: 0.0,
+            button: 0,
+            pressed: false,
+            scroll_delta_y: 0.0,
+            key_code: 0,
+            modifiers: mask,
             display_epoch: 0,
         }
     }

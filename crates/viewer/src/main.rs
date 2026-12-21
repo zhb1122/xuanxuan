@@ -149,6 +149,7 @@ struct ViewerWindowApp {
     texture: Option<TextureHandle>,
     video_size: (u32, u32),
     last_norm_pos: (f64, f64),
+    last_modifiers: u32,
     clipboard: Arc<Mutex<Option<clipboard::ClipboardSync>>>,
     last_clipboard_poll: Instant,
     had_focus: bool,
@@ -164,6 +165,14 @@ impl eframe::App for ViewerWindowApp {
         if *self.shutdown_rx.borrow() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
+        }
+
+        // When the viewer window loses focus, release any held remote modifiers so
+        // keys cannot stick on the remote machine.
+        let focused_now = ctx.input(|i| i.focused);
+        if !focused_now && self.last_modifiers != 0 {
+            self.last_modifiers = 0;
+            let _ = self.out_tx.send(Message::Input(InputEvent::modifiers(0)));
         }
 
         // Clipboard sync: only upload local clipboard changes while the viewer window has
@@ -268,6 +277,13 @@ impl eframe::App for ViewerWindowApp {
 impl ViewerWindowApp {
     fn forward_ui_events(&mut self, ctx: &Context, _resp: &egui::Response, rect: egui::Rect) {
         let vw = self.video_size.0.max(1) as f64;
+        let mods_now = ctx.input(|i| modifiers_mask(i.modifiers));
+        if mods_now != self.last_modifiers {
+            self.last_modifiers = mods_now;
+            let _ = self
+                .out_tx
+                .send(Message::Input(InputEvent::modifiers(mods_now)));
+        }
         let vh = self.video_size.1.max(1) as f64;
         ctx.input(|i| {
             if let Some(pos) = i.pointer.latest_pos() {
@@ -525,6 +541,7 @@ fn main() -> anyhow::Result<()> {
                 texture: None,
                 video_size: (1280, 720),
                 last_norm_pos: (0.5, 0.5),
+                last_modifiers: 0,
                 clipboard: app_clip,
                 last_clipboard_poll: Instant::now(),
                 had_focus: false,
