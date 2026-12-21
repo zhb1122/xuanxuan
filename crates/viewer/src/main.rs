@@ -442,7 +442,7 @@ fn main() -> anyhow::Result<()> {
                     let Ok(msg) = res else { break; };
                     match msg {
                         Message::Hello(h) => {
-                            println!("REMOTECRAFT_CONFIG {} {} 24", h.screen_width, h.screen_height);
+                            println!("REMOTECRAFT_CONFIG {} {} 60", h.screen_width, h.screen_height);
                         }
                         Message::VideoConfig(cfg) => {
                             println!("REMOTECRAFT_CONFIG {} {} {}", cfg.width, cfg.height, cfg.fps);

@@ -191,11 +191,11 @@ where
         screen_size()
     };
     let (mut enc_w, mut enc_h) = clamp_even_dimensions(raw_w, raw_h);
-    let fps = params.fps.clamp(1, 30);
+    let fps = params.fps.clamp(1, 60);
     let bitrate = if params.bitrate > 0 {
         params.bitrate
     } else {
-        2_500_000
+        6_000_000
     };
 
     let hello = Message::Hello(Hello {
@@ -292,7 +292,7 @@ where
                 return;
             }
         };
-        let frame_interval = Duration::from_millis((1000 / u64::from(fps)).max(16));
+        let frame_interval = Duration::from_millis((1000 / u64::from(fps)).max(8));
         let start = Instant::now();
         let mut epoch = 0u64;
         let mut last_clip_poll = Instant::now() - Duration::from_secs(1);

@@ -32,9 +32,9 @@ struct Cli {
     width: u32,
     #[arg(long, default_value_t = 0)]
     height: u32,
-    #[arg(long, default_value_t = 24)]
+    #[arg(long, default_value_t = 60)]
     fps: u32,
-    #[arg(long, default_value_t = 2_500_000)]
+    #[arg(long, default_value_t = 6_000_000)]
     bitrate: u32,
     #[arg(long)]
     synthetic: bool,
