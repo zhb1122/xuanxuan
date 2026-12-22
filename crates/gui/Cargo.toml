@@ -21,3 +21,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
 parking_lot = "0.12"
+# System-tray integration: closing the main window hides to tray instead of quitting,
+# so the background service keeps running and the window is one click away.
+tray-icon = "0.19"

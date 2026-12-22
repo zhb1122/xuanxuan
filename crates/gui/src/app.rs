@@ -82,6 +82,64 @@ pub struct RemoteCraftApp {
     dismissed_recent: Vec<String>,
     connect_notice: Option<ConnectStatusCard>,
     updater: Updater,
+    /// Handle to the system-tray icon; alive for as long as the app runs.
+    #[allow(dead_code)]
+    tray: Option<tray_icon::TrayIcon>,
+    tray_show_id: Option<tray_icon::menu::MenuId>,
+    tray_quit_id: Option<tray_icon::menu::MenuId>,
+    /// Set by the tray "退出" item so the next close request really terminates the app.
+    really_quit: bool,
+    ctx: Context,
+}
+
+/// Build the tray icon + menu. Failure is non-fatal (the app simply runs without a tray).
+fn build_tray() -> Option<(tray_icon::TrayIcon, tray_icon::menu::MenuId, tray_icon::menu::MenuId)> {
+    use tray_icon::menu::{Menu, MenuItem};
+    use tray_icon::{Icon, TrayIconBuilder};
+    let rgba: &[u8] = include_bytes!("../../../assets/icon_128.rgba");
+    let icon = Icon::from_rgba(rgba.to_vec(), 128, 128).ok()?;
+    let menu = Menu::new();
+    let show = MenuItem::new("显示主窗口", true, None);
+    let quit = MenuItem::new("退出璇璇", true, None);
+    menu.append(&show).ok()?;
+    menu.append(&quit).ok()?;
+    let tray = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_tooltip("璇璇远程")
+        .with_icon(icon)
+        .build()
+        .ok()?;
+    Some((tray, show.id().clone(), quit.id().clone()))
+}
+
+impl RemoteCraftApp {
+    /// Tray menu / double-click handling; call once per frame.
+    fn poll_tray_events(&mut self) {
+        if self.tray_show_id.is_none() && self.tray_quit_id.is_none() {
+            return;
+        }
+        if let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
+            if Some(&event.id) == self.tray_show_id.as_ref() {
+                self.show_main_window();
+            } else if Some(&event.id) == self.tray_quit_id.as_ref() {
+                self.really_quit = true;
+                self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+        // Left-click on the tray icon brings the window back too.
+        if let Ok(tray_icon::TrayIconEvent::Click {
+            button: tray_icon::MouseButton::Left,
+            ..
+        }) = tray_icon::TrayIconEvent::receiver().try_recv()
+        {
+            self.show_main_window();
+        }
+    }
+
+    fn show_main_window(&self) {
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
 }
 
 impl RemoteCraftApp {
@@ -110,7 +168,7 @@ impl RemoteCraftApp {
         let mut cloud = CloudPanel::new();
         cloud.set_language(ui_prefs.language);
 
-        let app = Self {
+        let mut app = Self {
             state_dir,
             lang: ui_prefs.language,
             devices,
@@ -139,8 +197,18 @@ impl RemoteCraftApp {
             dismissed_recent: ui_prefs.dismissed_recent,
             connect_notice: None,
             updater: Updater::new(),
+            ctx: cc.egui_ctx.clone(),
+            really_quit: false,
+            tray_show_id: None,
+            tray_quit_id: None,
+            tray: None,
         };
         if !cfg!(test) {
+            if let Some((tray, show_id, quit_id)) = build_tray() {
+                app.tray = Some(tray);
+                app.tray_show_id = Some(show_id);
+                app.tray_quit_id = Some(quit_id);
+            }
             app.updater.start_check(env!("CARGO_PKG_VERSION"));
         }
         app
@@ -1890,6 +1958,13 @@ impl RemoteCraftApp {
 
 impl eframe::App for RemoteCraftApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.poll_tray_events();
+        // Intercept the window-close request: X hides the GUI to the system tray while the
+        // background service keeps running; only the tray "退出" item really terminates.
+        if !self.really_quit && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
         crate::launch::mark_frame(ctx);
         let desired_title = catalog(self.lang).app_brand_name;
         if self.last_viewport_title != Some(desired_title) {
@@ -2289,6 +2364,11 @@ mod tests {
             dismissed_recent: Vec::new(),
             connect_notice: None,
             updater: Updater::new(),
+            ctx: Context::default(),
+            really_quit: false,
+            tray_show_id: None,
+            tray_quit_id: None,
+            tray: None,
         }
     }
 

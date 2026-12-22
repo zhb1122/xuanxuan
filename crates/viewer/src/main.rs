@@ -157,6 +157,9 @@ struct ViewerWindowApp {
     /// Set once the host's Hello advertises `unicode-input-v1`; gates `Message::Text`
     /// so legacy hosts (which would reject the unknown variant) never receive it.
     host_text_capable: Arc<AtomicBool>,
+    /// When true, paint the remote frame at 1:1 device pixels (centered, cropped) instead
+    /// of fitting the window — text stays razor sharp at the cost of a cropped viewport.
+    actual_pixels: bool,
 }
 
 impl eframe::App for ViewerWindowApp {
@@ -241,7 +244,42 @@ impl eframe::App for ViewerWindowApp {
             .show(ctx, |ui| {
                 let avail = ui.max_rect();
                 let resp = ui.allocate_rect(avail, Sense::click_and_drag());
-                let target_rect = fit_aspect_rect(avail, self.video_size.0, self.video_size.1);
+                let target_rect = if self.actual_pixels {
+                    // 1:1 device pixels: keep every encoded pixel mapped 1:1 to the screen so
+                    // scaled-down text stays crisp; the viewport is cropped when the frame is
+                    // larger than the window.
+                    egui::Rect::from_center_size(
+                        avail.center(),
+                        egui::vec2(self.video_size.0 as f32, self.video_size.1 as f32),
+                    )
+                } else {
+                    fit_aspect_rect(avail, self.video_size.0, self.video_size.1)
+                };
+
+                // Zoom toggle chip, top-right of the window.
+                let chip_label = if self.actual_pixels { "100% · 点击适配窗口" } else { "适配 · 点击原始尺寸" };
+                let chip_font = egui::FontId::proportional(12.0);
+                let chip_size = ui.painter().layout_no_wrap(chip_label.to_string(), chip_font.clone(), Color32::WHITE);
+                let chip_rect = egui::Rect::from_min_size(
+                    egui::pos2(avail.right() - chip_size.size().x - 18.0, avail.top() + 8.0),
+                    chip_size.size() + egui::vec2(14.0, 8.0),
+                );
+                let chip_resp = ui.interact(chip_rect, egui::Id::new("rc_zoom_chip"), Sense::click());
+                if chip_resp.clicked() {
+                    self.actual_pixels = !self.actual_pixels;
+                }
+                ui.painter().rect_filled(
+                    chip_rect,
+                    6.0,
+                    Color32::from_rgba_unmultiplied(20, 22, 28, if chip_resp.hovered() { 230 } else { 190 }),
+                );
+                ui.painter().text(
+                    chip_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    chip_label,
+                    chip_font,
+                    Color32::from_gray(225),
+                );
 
                 if let Some(ref tex) = self.texture {
                     ui.painter().image(
@@ -635,6 +673,7 @@ fn main() -> anyhow::Result<()> {
                 had_focus: false,
                 transfer_status: app_status,
                 host_text_capable: app_text_capable,
+                actual_pixels: false,
             }))
         }),
     );

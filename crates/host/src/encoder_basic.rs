@@ -30,7 +30,9 @@ impl BasicH264Encoder {
             // Cap max QP so 1080p text never turns blocky during screen bursts; min QP 16
             // avoids over-spending bits on flat regions.
             .qp(QpRange::new(16, 40))
-            .complexity(Complexity::Low)
+            // Medium motion-search quality: screen bursts (scrolling, dragging windows) stay
+            // sharper than Low without the CPU cost of High; static-skip keeps the load low.
+            .complexity(Complexity::Medium)
             // Periodic IDR every ~2s as a safety net (immediate recovery also driven by
             // force_intra_frame when our latest-only queue drops an encoded frame).
             .intra_frame_period(IntraFramePeriod::from_num_frames((fps_clamped * 2).max(30)));

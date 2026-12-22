@@ -130,7 +130,21 @@ async fn main() -> anyhow::Result<()> {
                     (cli.width, cli.height, cli.fps, cli.bitrate, cli.synthetic);
                 tokio::spawn(async move {
                     match open_host_stream_with_peer(&id_clone, &ticket).await {
-                        Ok((stream, _peer, _)) => {
+                        Ok((stream, peer, _)) => {
+                            // The public-cloud relay path is bottlenecked by the server's
+                            // uplink (a few Mbps): cap the encoder there so a 10 Mbps stream
+                            // never congests the tunnel into stalls. Direct paths keep the
+                            // full quality setting.
+                            let via_relay = peer.is_none();
+                            let mut effective_br = br;
+                            if via_relay {
+                                let default_br = if br > 0 { br } else { 10_000_000 };
+                                effective_br = default_br.min(4_000_000);
+                                tracing::info!(
+                                    "经中转分享，码率调整至 {} bps（直连可保持高码率）",
+                                    effective_br
+                                );
+                            }
                             let _ = serve_stream(
                                 stream,
                                 ShareParams {
@@ -138,7 +152,7 @@ async fn main() -> anyhow::Result<()> {
                                     width: w,
                                     height: h,
                                     fps,
-                                    bitrate: br,
+                                    bitrate: effective_br,
                                     synthetic: syn,
                                 },
                             )
