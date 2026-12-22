@@ -61,7 +61,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ok.status, 201)
         session = await ok.json()
         self.assertTrue(session["udp_control"])
-        self.assertFalse(session["relay"])
+        self.assertTrue(session["relay"])
         pend = await (await self.client.get("/v1/sessions/pending", headers=self.auth(device["device_token"]))).json()
         self.assertEqual(len(pend), 1)
         host_token, sid = pend[0]["host_token"], session["session_id"]
@@ -82,17 +82,18 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         seen = await (await self.client.get(f"/v1/sessions/{sid}/udp", headers=self.auth(session["viewer_token"]))).json()
         self.assertEqual(seen, {"ready": True, **offer})
 
-    async def test_twenty_wrong_codes_lock_the_device_for_three_hours(self):
+    async def test_wrong_codes_lock_the_device(self):
         self.no_minute_limits()
         device = await self.register()
         code = device["device_code"]
-        for i in range(20):
+        limit = ddr_server.DEVICE_DAILY_FAILURES
+        for i in range(limit):
             r = await self.client.post("/v1/sessions", json={"device_code": code, "access_password": f"{i:06d}"})
             self.assertEqual(r.status, 401)
         r = await self.client.post("/v1/sessions", json={"device_code": code, "access_password": "123456"})
         self.assertEqual(r.status, 429)
         q = self.state.failures[code]
-        q.extend(q.popleft() - 3 * 3600 + 60 for _ in range(len(q)))
+        q.extend(q.popleft() - ddr_server.DEVICE_FAILURE_WINDOW + 60 for _ in range(len(q)))
         self.assertFalse(self.state.device_failures_allowed(code))
         q.extend(q.popleft() - 61 for _ in range(len(q)))
         self.assertTrue(self.state.device_failures_allowed(code))
@@ -118,9 +119,82 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stun_list_names_the_public_host(self):
         got = await (await self.client.get("/v1/stun")).json()
-        self.assertEqual(got, {"servers": ["rv.example.com:3478"]})
+        self.assertEqual(got["servers"][0], "rv.example.com:3478")
 
-    async def test_a12_app_cleanup_closes_sqlite_connection(self):
+    async def test_successful_logins_do_not_trip_rate_limits(self):
+        device = await self.register()
+        code = device["device_code"]
+        tok = device["device_token"]
+        for _ in range(ddr_server.DEVICE_ATTEMPTS + 20):
+            ok = await self.client.post("/v1/sessions", json={"device_code": code, "access_password": "123456"})
+            self.assertEqual(ok.status, 201)
+            sid = (await ok.json())["session_id"]
+            # Host immediately drops / viewer abandons -> simulated by releasing the slot via expire.
+            self.state.sessions[sid].last_active -= ddr_server.SESSION_TTL + 1
+            self.state.expire()
+            self.assertNotIn(sid, self.state.sessions)
+        self.assertEqual(self.state.store.get(code)["device_code"], code)
+        self.assertFalse(self.state.attempts.get(f"devfail:{code}"))
+
+    async def test_relay_active_sessions_expire_and_release_capacity(self):
+        import time
+        with unittest.mock.patch.object(ddr_server, "RELAY_IDLE_TIMEOUT", 10000):
+            device = await self.register()
+            code = device["device_code"]
+            sids = []
+            for _ in range(ddr_server.MAX_DEVICE_SESSIONS):
+                ok = await self.client.post("/v1/sessions", json={"device_code": code, "access_password": "123456"})
+                self.assertEqual(ok.status, 201)
+                sids.append((await ok.json())["session_id"])
+            full = await self.client.post("/v1/sessions", json={"device_code": code, "access_password": "123456"})
+            self.assertEqual(full.status, 429)
+            # Simulate active relay on all of them: they must NOT expire under normal SESSION_TTL.
+            for sid in sids:
+                self.state.sessions[sid].relay_conns["viewer"] = (None, None)
+                self.state.sessions[sid].last_active = time.monotonic() - ddr_server.SESSION_TTL - 5
+            self.state.expire()
+            self.assertEqual(len(self.state.sessions), len(sids))
+            # Once the relays close (conns removed), idle sessions past SESSION_TTL expire and free slots.
+            for sid in sids:
+                self.state.sessions[sid].relay_conns.clear()
+            self.state.expire()
+            self.assertNotIn(sids[0], self.state.sessions)
+            ok = await self.client.post("/v1/sessions", json={"device_code": code, "access_password": "123456"})
+            self.assertEqual(ok.status, 201)
+
+    async def test_relay_pipe_transfers_both_ways_and_frees_session(self):
+        import asyncio
+        from ddr_server import handle_relay
+        device = await self.register()
+        code = device["device_code"]
+        r = await self.client.post("/v1/sessions", json={"device_code": code, "access_password": "123456"})
+        info = await r.json()
+        sid = info["session_id"]
+        session = self.state.sessions[sid]
+
+        server = await asyncio.start_server(lambda rd, wr: handle_relay(rd, wr, self.state), "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+
+        async def conn(tok):
+            rd, wr = await asyncio.open_connection("127.0.0.1", port)
+            wr.write(f"{sid}\n{tok}\n".encode())
+            await wr.drain()
+            return rd, wr
+
+        hr, hw = await conn(session.host_token)
+        vr, vw = await conn(session.viewer_token)
+        vw.write(b"ping-from-viewer")
+        await vw.drain()
+        self.assertEqual(await asyncio.wait_for(hr.read(16), 3), b"ping-from-viewer")
+        hw.write(b"frame-from-host")
+        await hw.drain()
+        self.assertEqual(await asyncio.wait_for(vr.read(15), 3), b"frame-from-host")
+
+        vw.close()
+        hw.close()
+        server.close()
+        await asyncio.sleep(0.2)
+        self.assertNotIn(sid, self.state.sessions)
         import sqlite3
         with tempfile.TemporaryDirectory() as td:
             local_state = State(Path(td), KEY, "rv.example.com", 3478)

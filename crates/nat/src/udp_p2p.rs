@@ -329,14 +329,15 @@ pub async fn bind_and_gather_udp_p2p(
     }
     host_addrs.sort_by_key(candidate_priority_rank);
 
-    // Resolve all STUN servers concurrently (bounded 160ms) and send all Binding Requests
-    // in a single burst so Multi-WAN routers expose every uplink reflexive mapping fast.
+    // Resolve all STUN servers concurrently, send each Binding Request as soon as its own DNS
+    // lookup finishes (a slow DNS server never delays replies from fast STUN servers), and read
+    // replies concurrently with the remaining lookups. Returns typically in <100ms.
     let mut lookup_set = tokio::task::JoinSet::new();
-    for &srv in stun_servers {
+    for &srv in stun_servers.iter().take(8) {
         let srv_owned = srv.to_string();
         lookup_set.spawn(async move {
             tokio::time::timeout(
-                Duration::from_millis(160),
+                Duration::from_millis(400),
                 tokio::net::lookup_host(srv_owned),
             )
             .await
@@ -345,53 +346,83 @@ pub async fn bind_and_gather_udp_p2p(
             .and_then(|mut it| it.find(|a| a.is_ipv4()))
         });
     }
-    let mut pending_txs: Vec<[u8; 12]> = Vec::new();
-    while let Some(res) = lookup_set.join_next().await {
-        if let Ok(Some(dst)) = res {
-            let tx_id: [u8; 12] = rand::random();
-            let mut req = [0u8; 20];
-            req[0..2].copy_from_slice(&0x0001u16.to_be_bytes());
-            req[4..8].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
-            req[8..20].copy_from_slice(&tx_id);
-            if sock.send_to(&req, dst).await.is_ok() {
-                pending_txs.push(tx_id);
-            }
-        }
-    }
 
     let mut srflx_addrs: Vec<SocketAddr> = Vec::new();
-    if !pending_txs.is_empty() {
-        let start = Instant::now();
-        let hard_deadline = start + Duration::from_millis(220);
-        let mut buf = [0u8; 512];
-        let mut replies = 0usize;
-        while Instant::now() < hard_deadline && replies < pending_txs.len() {
-            // Once >= 2 STUN servers have replied and >= 85ms elapsed, don't stall on slow servers.
-            let cap_deadline = if replies >= 2 {
-                (start + Duration::from_millis(85)).min(hard_deadline)
-            } else {
-                hard_deadline
+    let start = Instant::now();
+    let hard_deadline = start + Duration::from_millis(650);
+    let mut sent_txs: Vec<[u8; 12]> = Vec::new();
+    let mut replies = 0usize;
+    let mut first_reply_at: Option<Instant> = None;
+    let mut buf = [0u8; 512];
+
+    while !lookup_set.is_empty() || !sent_txs.is_empty() {
+        let now = Instant::now();
+        if now >= hard_deadline {
+            break;
+        }
+        if replies >= 2 && first_reply_at.is_some_and(|f| f.elapsed() >= Duration::from_millis(60)) {
+            break;
+        }
+        if lookup_set.is_empty() {
+            let done_grace = match replies {
+                0 => Duration::from_millis(450),
+                1 => Duration::from_millis(250),
+                _ => Duration::from_millis(80),
             };
-            let rem = cap_deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
+            if now.duration_since(start) >= done_grace {
                 break;
             }
-            match tokio::time::timeout(rem, sock.recv_from(&mut buf)).await {
-                Ok(Ok((n, _from))) => {
-                    for tx in &pending_txs {
+        }
+
+        let mut wake = hard_deadline;
+        if replies >= 2 {
+            if let Some(first) = first_reply_at {
+                wake = wake.min(first + Duration::from_millis(60));
+            }
+        }
+        if lookup_set.is_empty() {
+            let done_grace = match replies {
+                0 => Duration::from_millis(450),
+                1 => Duration::from_millis(250),
+                _ => Duration::from_millis(80),
+            };
+            wake = wake.min(start + done_grace);
+        }
+        let sleep_for = wake
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
+
+        tokio::select! {
+            res = lookup_set.join_next(), if !lookup_set.is_empty() => {
+                if let Some(Ok(Some(dst))) = res {
+                    let tx_id: [u8; 12] = rand::random();
+                    let mut req = [0u8; 20];
+                    req[0..2].copy_from_slice(&0x0001u16.to_be_bytes());
+                    req[4..8].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+                    req[8..20].copy_from_slice(&tx_id);
+                    if sock.send_to(&req, dst).await.is_ok() {
+                        sent_txs.push(tx_id);
+                    }
+                }
+            }
+            r = tokio::time::timeout(sleep_for, sock.recv_from(&mut buf)), if !sent_txs.is_empty() => {
+                if let Ok(Ok((n, _from))) = r {
+                    for tx in &sent_txs {
                         if let Some(srflx) = parse_stun_binding_addr(&buf[..n], tx) {
                             replies += 1;
                             if !srflx_addrs.contains(&srflx) {
                                 srflx_addrs.push(srflx);
                             }
+                            first_reply_at.get_or_insert_with(Instant::now);
                             break;
                         }
                     }
                 }
-                _ => break,
             }
+            _ = tokio::time::sleep(sleep_for), if sent_txs.is_empty() => {}
         }
     }
+    lookup_set.abort_all();
 
     // Place private LAN candidates FIRST so same-subnet peers lock onto pure Layer-2 LAN
     // (`UDP 局域网直连`, <10ms) instead of bouncing through router Hairpin NAT.

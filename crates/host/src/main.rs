@@ -34,7 +34,7 @@ struct Cli {
     height: u32,
     #[arg(long, default_value_t = 60)]
     fps: u32,
-    #[arg(long, default_value_t = 6_000_000)]
+    #[arg(long, default_value_t = 10_000_000)]
     bitrate: u32,
     #[arg(long)]
     synthetic: bool,
@@ -98,17 +98,27 @@ async fn main() -> anyhow::Result<()> {
     println!("REMOTECRAFT_DEVICE {}", identity.device_code);
     let host_name = local_host_name();
     let mut last_hb = Instant::now() - Duration::from_secs(60);
+    let mut hb_interval = Duration::from_secs(15);
+    let mut hb_fails = 0u32;
     let mut online_reported = false;
 
     loop {
         let accept = guest_access_active(&state_dir) || std::env::var("RC_DAEMON_MANAGED").is_err();
-        if last_hb.elapsed() >= Duration::from_secs(15) {
+        if last_hb.elapsed() >= hb_interval {
             if heartbeat_with_mode(&identity, accept).await.is_ok() {
                 last_hb = Instant::now();
+                hb_interval = Duration::from_secs(15);
+                hb_fails = 0;
                 if !online_reported {
                     online_reported = true;
                     println!("REMOTECRAFT_ONLINE true");
                 }
+            } else {
+                // Transient failure: exponential backoff (2s -> 4s -> ... -> 30s max) instead
+                // of hammering the server every poll tick.
+                hb_fails = (hb_fails + 1).min(5);
+                hb_interval = Duration::from_secs((1u64 << hb_fails).min(30));
+                last_hb = Instant::now();
             }
         }
 
@@ -140,6 +150,7 @@ async fn main() -> anyhow::Result<()> {
             }
         }
 
-        tokio::time::sleep(Duration::from_millis(800)).await;
+        // 250ms pickup latency for incoming sessions (was 800ms).
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }

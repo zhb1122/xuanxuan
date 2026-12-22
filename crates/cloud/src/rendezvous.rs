@@ -2,7 +2,8 @@
 //! end-to-end TLS control channel over a punched UDP path (udp_control.rs).
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use remotecraft_nat::NatPolicy;
+use remotecraft_core::{write_frame, Message};
+use remotecraft_nat::{is_lan_or_private_ip, NatPolicy};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -12,10 +13,15 @@ use std::{
     io::Write,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::Arc,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    task::{Context, Poll},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 
 pub type CloudError = String;
 pub trait AsyncReadWrite: AsyncRead + AsyncWrite {}
@@ -1727,7 +1733,7 @@ async fn resolve_stun_servers(
         }
     }
     let fetched = tokio::time::timeout(
-        Duration::from_millis(450),
+        Duration::from_millis(800),
         fetch_stun_servers(server_url, ca),
     )
     .await
@@ -1817,18 +1823,34 @@ async fn poll_udp_peer(
         if tokio::time::Instant::now() >= deadline {
             return Err("等待对端打洞地址超时".to_string());
         }
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+}
+
+fn filter_offer_candidates(offer: &mut crate::udp_control::UdpOffer, policy: NatPolicy) {
+    if policy == NatPolicy::LanOnly {
+        offer.candidates.retain(|raw| {
+            raw.parse::<SocketAddr>()
+                .map(|a| is_lan_or_private_ip(a.ip()))
+                .unwrap_or(false)
+        });
     }
 }
 
 async fn gather_udp_control(
     server_url: &str,
     ca: Option<&str>,
+    policy: NatPolicy,
 ) -> Result<crate::udp_control::Gathered, CloudError> {
     let include_loopback = is_loopback_host(&validate_server_url(server_url)?);
     let stun = resolve_stun_servers(server_url, ca, include_loopback).await;
     let refs: Vec<&str> = stun.iter().map(String::as_str).collect();
-    crate::udp_control::gather(&refs).await
+    let mut gathered = crate::udp_control::gather(&refs).await?;
+    filter_offer_candidates(&mut gathered.offer, policy);
+    if gathered.offer.candidates.is_empty() {
+        return Err("没有符合当前策略的打洞候选地址".to_string().into());
+    }
+    Ok(gathered)
 }
 
 /// Open a TLS stream to the coordinator's relay port and authenticate as this session's role.
@@ -1863,16 +1885,18 @@ async fn relay_connect(
     .with_no_client_auth();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
     let tcp = tokio::time::timeout(
-        Duration::from_secs(8),
+        Duration::from_secs(4),
         tokio::net::TcpStream::connect((host.as_str(), relay_port)),
     )
     .await
     .map_err(|_| "连接中继服务器超时".to_string())?
     .map_err(|_| "无法连接中继服务器".to_string())?;
+    // Low-latency frames and input events must not wait on Nagle's algorithm.
+    let _ = tcp.set_nodelay(true);
     let server_name = rustls::pki_types::ServerName::try_from(host)
         .map_err(|_| "中继服务器地址无效".to_string())?;
     let mut stream = tokio::time::timeout(
-        Duration::from_secs(8),
+        Duration::from_secs(4),
         connector.connect(server_name, tcp),
     )
     .await
@@ -1893,14 +1917,20 @@ async fn relay_connect(
 async fn host_udp_control(
     identity: &DeviceIdentity,
     session: &PendingSession,
+    policy: NatPolicy,
+    peer_offer_seen: Option<Arc<AtomicBool>>,
 ) -> Result<(BoxStream, SelectedPath), CloudError> {
     let ca = identity.ca_certificate_pem.as_deref();
-    let mine = gather_udp_control(&identity.server_url, ca).await?;
+    let mine = gather_udp_control(&identity.server_url, ca, policy).await?;
     post_udp_offer(&identity.server_url, &session.session_id, &session.host_token, ca, &mine.offer)
         .await?;
-    let peer =
+    let mut peer =
         poll_udp_peer(&identity.server_url, &session.session_id, &session.host_token, ca, UDP_PEER_WAIT)
             .await?;
+    if let Some(flag) = peer_offer_seen {
+        flag.store(true, Ordering::Relaxed);
+    }
+    filter_offer_candidates(&mut peer, policy);
     let (stream, addr) =
         crate::udp_control::host_accept(mine, &peer, server_tls(identity)?, UDP_HOST_ACCEPT_WAIT).await?;
     println!("REMOTECRAFT_PATH udp {addr}");
@@ -1913,26 +1943,17 @@ async fn viewer_udp_control_with_wait(
     viewer_token: &str,
     certificate: &[u8],
     peer_wait: Duration,
+    policy: NatPolicy,
 ) -> Result<(BoxStream, SelectedPath), CloudError> {
     let ca = settings.ca_certificate_pem.as_deref();
-    let mine = gather_udp_control(&settings.server_url, ca).await?;
+    let mine = gather_udp_control(&settings.server_url, ca, policy).await?;
     post_udp_offer(&settings.server_url, session_id, viewer_token, ca, &mine.offer).await?;
-    let peer = poll_udp_peer(&settings.server_url, session_id, viewer_token, ca, peer_wait).await?;
+    let mut peer = poll_udp_peer(&settings.server_url, session_id, viewer_token, ca, peer_wait).await?;
+    filter_offer_candidates(&mut peer, policy);
     let (stream, addr) =
         crate::udp_control::viewer_connect(mine, &peer, pinned_client_tls(certificate)?).await?;
     emit_stdout_telemetry(format_args!("REMOTECRAFT_PATH udp {addr}"));
     Ok((Box::new(stream), SelectedPath::Udp(addr)))
-}
-
-#[allow(dead_code)]
-async fn viewer_udp_control(
-    settings: &CloudSettings,
-    session_id: &str,
-    viewer_token: &str,
-    certificate: &[u8],
-) -> Result<(BoxStream, SelectedPath), CloudError> {
-    viewer_udp_control_with_wait(settings, session_id, viewer_token, certificate, UDP_PEER_WAIT)
-        .await
 }
 
 
@@ -1948,40 +1969,243 @@ enum SelectedPath {
     Relay(String),
 }
 
+/// A stream with already-peeked bytes placed back in front of it, so peeking on relay never
+/// drops a byte of the framed protocol.
+struct PrependStream {
+    prefix: Vec<u8>,
+    offset: usize,
+    inner: BoxStream,
+}
+
+impl PrependStream {
+    fn new(prefix: Vec<u8>, inner: BoxStream) -> Self {
+        Self { prefix, offset: 0, inner }
+    }
+}
+
+impl AsyncRead for PrependStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.offset < self.prefix.len() {
+            let rem = &self.prefix[self.offset..];
+            let n = rem.len().min(buf.remaining());
+            buf.put_slice(&rem[..n]);
+            self.offset += n;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for PrependStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+fn relay_label(server_url: &str, port: u16) -> String {
+    let host = validate_server_url(server_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_default();
+    format!("{host}:{port}")
+}
+
+/// Viewer commits to relay by sending a standard framed `Ping`. A new host peeks for this
+/// signal and starts `serve_stream` with these bytes prepended; an old host simply answers
+/// `Pong`. Both stay 100% wire-compatible.
+async fn commit_viewer_relay(
+    mut stream: BoxStream,
+    label: String,
+) -> Result<(BoxStream, SelectedPath), CloudError> {
+    write_frame(&mut stream, &Message::Ping { nonce: 1 })
+        .await
+        .map_err(|e| format!("中继通道握手失败：{e}"))?;
+    emit_stdout_telemetry(format_args!("REMOTECRAFT_PATH relay {label}"));
+    Ok((stream, SelectedPath::Relay(label)))
+}
+
+async fn host_relay_only(
+    identity: &DeviceIdentity,
+    session: &PendingSession,
+    port: u16,
+) -> Result<(BoxStream, SelectedPath), CloudError> {
+    let stream = relay_connect(
+        &identity.server_url,
+        identity.ca_certificate_pem.as_deref(),
+        &session.session_id,
+        &session.host_token,
+        port,
+    )
+    .await?;
+    let label = relay_label(&identity.server_url, port);
+    println!("REMOTECRAFT_PATH relay {label}");
+    Ok((stream, SelectedPath::Relay(label)))
+}
+
+async fn viewer_relay_only(
+    settings: &CloudSettings,
+    session_id: &str,
+    viewer_token: &str,
+    port: u16,
+) -> Result<(BoxStream, SelectedPath), CloudError> {
+    let stream = relay_connect(
+        &settings.server_url,
+        settings.ca_certificate_pem.as_deref(),
+        session_id,
+        viewer_token,
+        port,
+    )
+    .await?;
+    let label = relay_label(&settings.server_url, port);
+    emit_stdout_telemetry(format_args!("REMOTECRAFT_PATH relay {label}"));
+    Ok((stream, SelectedPath::Relay(label)))
+}
+
+/// NAT policy honoured. `Auto` / `LanOnly` run a coordinated race:
+/// - both peers connect the relay in parallel with UDP hole punching (a warm fallback),
+/// - both prefer the punched QUIC path whenever it comes up inside the preference window,
+/// - when P2P loses, the viewer commits relay explicitly and the host peeks that signal (or
+///   falls back to relay for old viewers that never send anything first).
 async fn open_host_stream_inner(
     identity: &DeviceIdentity,
     session: &PendingSession,
     policy: NatPolicy,
 ) -> Result<(BoxStream, SelectedPath), CloudError> {
-    let _ = policy;
-    if session.relay {
-        if let Some(port) = session.relay_port {
-            let ca = identity.ca_certificate_pem.as_deref();
-            match relay_connect(
-                &identity.server_url,
-                ca,
-                &session.session_id,
-                &session.host_token,
-                port,
-            )
-            .await
-            {
-                Ok(stream) => {
-                    let host = validate_server_url(&identity.server_url)
-                        .ok()
-                        .and_then(|u| u.host_str().map(str::to_string))
-                        .unwrap_or_default();
-                    let label = format!("{host}:{port}");
-                    println!("REMOTECRAFT_PATH relay {label}");
-                    return Ok((stream, SelectedPath::Relay(label)));
+    let relay_port = if session.relay { session.relay_port } else { None };
+    if policy == NatPolicy::RelayOnly {
+        let port = relay_port.ok_or_else(|| "服务器未提供中继端口".to_string())?;
+        return host_relay_only(identity, session, port).await;
+    }
+
+    if let Some(port) = relay_port {
+        let label = relay_label(&identity.server_url, port);
+        let ca = identity.ca_certificate_pem.as_deref();
+        let peer_offer_seen = Arc::new(AtomicBool::new(false));
+        let mut udp_fut = Box::pin(tokio::time::timeout(
+            Duration::from_secs(20),
+            host_udp_control(identity, session, policy, Some(peer_offer_seen.clone())),
+        ));
+        let mut relay_fut = Box::pin(relay_connect(
+            &identity.server_url,
+            ca,
+            &session.session_id,
+            &session.host_token,
+            port,
+        ));
+        let mut udp_open = true;
+        let mut relay_open = true;
+        let mut ready_relay: Option<BoxStream> = None;
+        let mut relay_since: Option<tokio::time::Instant> = None;
+        let mut relay_reader_open = false;
+        let mut peek_buf = vec![0u8; 2048];
+        let mut udp_err: Option<String> = None;
+        let mut relay_err: Option<String> = None;
+
+        loop {
+            let fallback_at = relay_since.map(|t0| {
+                // Old viewers never post a UDP offer; give them relay after 3.2s. Once a UDP
+                // offer arrived the viewer is P2P-capable, so give it until 5.0s to commit.
+                let budget = if peer_offer_seen.load(Ordering::Relaxed) {
+                    Duration::from_millis(5000)
+                } else {
+                    Duration::from_millis(3200)
+                };
+                t0 + budget
+            });
+            tokio::select! {
+                biased;
+                res = &mut udp_fut, if udp_open => {
+                    udp_open = false;
+                    match res {
+                        Ok(Ok(pair)) => return Ok(pair),
+                        Ok(Err(e)) => udp_err = Some(e),
+                        Err(_) => udp_err = Some("UDP 打洞通道超时".to_string()),
+                    }
+                    if ready_relay.is_none() && !relay_open {
+                        return Err(format!("P2P 与中继均连接失败（{}）", udp_err.clone().unwrap_or_default()));
+                    }
                 }
-                Err(err) => {
-                    tracing::warn!("relay connect failed, falling back to udp punch: {err}");
+                res = &mut relay_fut, if relay_open => {
+                    relay_open = false;
+                    match res {
+                        Ok(s) => {
+                            ready_relay = Some(s);
+                            relay_since = Some(tokio::time::Instant::now());
+                            relay_reader_open = true;
+                        }
+                        Err(e) => {
+                            relay_err = Some(e);
+                            if !udp_open {
+                                return Err(format!(
+                                    "中继连接失败（{}）；P2P：{}",
+                                    relay_err.clone().unwrap_or_default(),
+                                    udp_err.unwrap_or_default()
+                                ));
+                            }
+                        }
+                    }
+                }
+                n = async {
+                    match ready_relay.as_mut() {
+                        Some(s) => s.read(&mut peek_buf).await,
+                        None => std::future::pending::<std::io::Result<usize>>().await,
+                    }
+                }, if ready_relay.is_some() && relay_reader_open => {
+                    match n {
+                        Ok(0) | Err(_) => {
+                            // Viewer closed relay: it chose UDP (or aborted). Keep waiting on UDP.
+                            relay_reader_open = false;
+                            ready_relay = None;
+                            relay_since = None;
+                        }
+                        Ok(n) => {
+                            // Viewer explicitly committed to relay (sent framed Ping).
+                            let stream = ready_relay.take().unwrap();
+                            println!("REMOTECRAFT_PATH relay {label}");
+                            return Ok((
+                                Box::new(PrependStream::new(peek_buf[..n].to_vec(), stream)),
+                                SelectedPath::Relay(label),
+                            ));
+                        }
+                    }
+                }
+                _ = tokio::time::sleep_until(fallback_at.unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600))), if fallback_at.is_some() && relay_reader_open => {
+                    if let Some(stream) = ready_relay.take() {
+                        println!("REMOTECRAFT_PATH relay {label}");
+                        return Ok((
+                            Box::new(PrependStream::new(Vec::new(), stream)),
+                            SelectedPath::Relay(label),
+                        ));
+                    }
+                }
+                else => {
+                    return Err(format!(
+                        "P2P 与中继均未建立（P2P：{}；中继：{}）",
+                        udp_err.unwrap_or_else(|| "无可用通道".to_string()),
+                        relay_err.unwrap_or_else(|| "已断开".to_string()),
+                    ));
                 }
             }
         }
     }
-    host_udp_control(identity, session).await
+
+    host_udp_control(identity, session, policy, None).await
 }
 
 pub async fn open_host_stream(
@@ -2064,35 +2288,159 @@ async fn open_viewer_stream_with_auth(
     // TOFU certificate fingerprint verification before connecting.
     verify_or_record_known_host(state_dir, &settings.server_url, &code, &certificate)?;
 
-    let _ = (policy, config);
-    if session.relay {
-        if let Some(port) = session.relay_port {
-            match relay_connect(
-                &settings.server_url,
-                settings.ca_certificate_pem.as_deref(),
-                &session.session_id,
-                &session.viewer_token,
-                port,
-            )
-            .await
-            {
-                Ok(stream) => {
-                    let host = validate_server_url(&settings.server_url)
-                        .ok()
-                        .and_then(|u| u.host_str().map(str::to_string))
-                        .unwrap_or_default();
-                    let label = format!("{host}:{port}");
-                    emit_stdout_telemetry(format_args!("REMOTECRAFT_PATH relay {label}"));
-                    return Ok((stream, SelectedPath::Relay(label)));
+    let _ = config;
+
+    let relay_port = if session.relay { session.relay_port } else { None };
+    if policy == NatPolicy::RelayOnly {
+        let port = relay_port.ok_or_else(|| "服务器未提供中继端口".to_string())?;
+        return viewer_relay_only(&settings, &session.session_id, &session.viewer_token, port).await;
+    }
+
+    if let Some(port) = relay_port {
+        let label = relay_label(&settings.server_url, port);
+        let ca = settings.ca_certificate_pem.as_deref();
+        // Bounded P2P preference window: UU-style fast connect — take direct QUIC when it
+        // comes up within 2.8s (or immediately when it succeeds), else take warm relay.
+        const VIEWER_P2P_PREFERENCE: Duration = Duration::from_millis(2800);
+        const VIEWER_RACE_PEER_WAIT: Duration = Duration::from_millis(2400);
+        let grace_deadline = tokio::time::Instant::now() + VIEWER_P2P_PREFERENCE;
+
+        let mut udp_fut = Box::pin(viewer_udp_control_with_wait(
+            settings,
+            &session.session_id,
+            &session.viewer_token,
+            &certificate,
+            VIEWER_RACE_PEER_WAIT,
+            policy,
+        ));
+        let mut relay_fut = Box::pin(relay_connect(
+            &settings.server_url,
+            ca,
+            &session.session_id,
+            &session.viewer_token,
+            port,
+        ));
+        let mut udp_open = true;
+        let mut relay_open = true;
+        let mut ready_relay: Option<BoxStream> = None;
+        let mut relay_reader_open = false;
+        let mut rbuf = vec![0u8; 2048];
+        let mut udp_err: Option<String> = None;
+        let mut relay_err: Option<String> = None;
+        let mut prefer_relay_now = false;
+        let mut retried_relay = false;
+
+        loop {
+            if prefer_relay_now {
+                if let Some(stream) = ready_relay.take() {
+                    return commit_viewer_relay(stream, label).await;
                 }
-                Err(err) => {
-                    tracing::warn!("relay connect failed, falling back to udp punch: {err}");
+                if !relay_open {
+                    if !retried_relay {
+                        retried_relay = true;
+                        match relay_connect(
+                            &settings.server_url,
+                            ca,
+                            &session.session_id,
+                            &session.viewer_token,
+                            port,
+                        )
+                        .await
+                        {
+                            Ok(s) => return commit_viewer_relay(s, label).await,
+                            Err(e) => relay_err = Some(e),
+                        }
+                    }
+                    // Relay unavailable right now; fall back to whatever P2P may still achieve.
+                    prefer_relay_now = false;
+                }
+            }
+
+            tokio::select! {
+                biased;
+                res = &mut udp_fut, if udp_open => {
+                    udp_open = false;
+                    match res {
+                        Ok(pair) => return Ok(pair),
+                        Err(e) => {
+                            udp_err = Some(e);
+                            prefer_relay_now = true;
+                            if let Some(stream) = ready_relay.take() {
+                                return commit_viewer_relay(stream, label).await;
+                            }
+                        }
+                    }
+                }
+                res = &mut relay_fut, if relay_open => {
+                    relay_open = false;
+                    match res {
+                        Ok(s) => {
+                            ready_relay = Some(s);
+                            relay_reader_open = true;
+                            if prefer_relay_now || tokio::time::Instant::now() >= grace_deadline {
+                                let stream = ready_relay.take().unwrap();
+                                return commit_viewer_relay(stream, label).await;
+                            }
+                        }
+                        Err(e) => {
+                            relay_err = Some(e);
+                            if !udp_open {
+                                return Err(format!(
+                                    "连接失败（P2P：{}；中转：{}）",
+                                    udp_err.clone().unwrap_or_default(),
+                                    relay_err.clone().unwrap_or_default()
+                                ));
+                            }
+                        }
+                    }
+                }
+                n = async {
+                    match ready_relay.as_mut() {
+                        Some(s) => s.read(&mut rbuf).await,
+                        None => std::future::pending::<std::io::Result<usize>>().await,
+                    }
+                }, if ready_relay.is_some() && relay_reader_open => {
+                    match n {
+                        Ok(0) | Err(_) => {
+                            relay_reader_open = false;
+                            ready_relay = None;
+                        }
+                        Ok(n) => {
+                            // Legacy relay-first host writes Hello immediately on relay: switch to
+                            // that already-open stream right away without sending anything extra.
+                            let stream = ready_relay.take().unwrap();
+                            emit_stdout_telemetry(format_args!("REMOTECRAFT_PATH relay {label}"));
+                            return Ok((
+                                Box::new(PrependStream::new(rbuf[..n].to_vec(), stream)),
+                                SelectedPath::Relay(label),
+                            ));
+                        }
+                    }
+                }
+                _ = tokio::time::sleep_until(grace_deadline), if !prefer_relay_now => {
+                    prefer_relay_now = true;
+                }
+                else => {
+                    return Err(format!(
+                        "连接通道均未建立（P2P：{}；中转：{}）",
+                        udp_err.unwrap_or_else(|| "未就绪".to_string()),
+                        relay_err.unwrap_or_else(|| "未就绪".to_string()),
+                    ));
                 }
             }
         }
     }
-    viewer_udp_control(settings, &session.session_id, &session.viewer_token, &certificate).await
-    }
+
+    viewer_udp_control_with_wait(
+        settings,
+        &session.session_id,
+        &session.viewer_token,
+        &certificate,
+        UDP_PEER_WAIT,
+        policy,
+    )
+    .await
+}
     
 pub async fn open_viewer_stream(
     settings: &CloudSettings,
@@ -2116,5 +2464,112 @@ pub async fn open_viewer_stream_with_peer(
         SelectedPath::Udp(addr) => (stream, Some(addr), None),
         SelectedPath::Relay(_) => (stream, None, None),
     })
+}
+
+/// Test harness entry point with an explicit NAT policy (avoids mutating process env in tests).
+#[doc(hidden)]
+pub async fn open_host_stream_with_policy(
+    identity: &DeviceIdentity,
+    session: &PendingSession,
+    policy: NatPolicy,
+) -> Result<(BoxStream, Option<SocketAddr>), CloudError> {
+    let (stream, path) = open_host_stream_inner(identity, session, policy).await?;
+    Ok(match path {
+        SelectedPath::Udp(addr) => (stream, Some(addr)),
+        SelectedPath::Relay(_) => (stream, None),
+    })
+}
+
+/// Test harness entry point with an explicit NAT policy (avoids mutating process env in tests).
+#[doc(hidden)]
+pub async fn open_viewer_stream_with_policy(
+    settings: &CloudSettings,
+    code: &str,
+    password: &str,
+    policy: NatPolicy,
+) -> Result<(BoxStream, Option<SocketAddr>), CloudError> {
+    let state_dir = default_state_dir();
+    let (stream, path) =
+        open_viewer_stream_inner(settings, code, password, &state_dir, policy).await?;
+    Ok(match path {
+        SelectedPath::Udp(addr) => (stream, Some(addr)),
+        SelectedPath::Relay(_) => (stream, None),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use remotecraft_core::{read_frame, Message};
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn prepend_stream_replays_peeked_ping_and_keeps_trailing_bytes_in_sync() {
+        let (server_side, client_side) = tokio::io::duplex(64 * 1024);
+        let mut client_stream: BoxStream = Box::new(client_side);
+
+        // Client (viewer) commits to relay with framed Ping, then immediately sends more data.
+        let client_write = tokio::spawn(async move {
+            write_frame(&mut client_stream, &Message::Ping { nonce: 1 })
+                .await
+                .unwrap();
+            client_stream.write_all(b"tail-bytes").await.unwrap();
+            client_stream.flush().await.unwrap();
+        });
+
+        // Host peeks the first bytes from relay (like open_host_stream_inner).
+        let mut server_reader = server_side;
+        let mut peek = vec![0u8; 16];
+        let n = server_reader.read(&mut peek).await.unwrap();
+        assert!(n > 4, "framed Ping must be readable on peek");
+
+        let mut stream = PrependStream::new(peek[..n].to_vec(), Box::new(server_reader));
+        // Prepending wrapper itself is read by serve_stream's read_frame...
+        // Wrap reader half so write half is unused here.
+        let first = read_frame(&mut stream).await.unwrap();
+        assert!(matches!(first, Message::Ping { nonce: 1 }));
+
+        let mut tail = [0u8; 10];
+        tokio::io::AsyncReadExt::read_exact(&mut stream, &mut tail)
+            .await
+            .unwrap();
+        assert_eq!(&tail, b"tail-bytes");
+        client_write.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn prepend_stream_handles_prefix_larger_than_read_buffer_and_writes() {
+        let (a, mut b) = tokio::io::duplex(4096);
+        let prefix = vec![7u8; 100];
+        let mut s = PrependStream::new(prefix.clone(), Box::new(a));
+
+        // Write direction delegates straight to the inner stream.
+        s.write_all(b"from-client").await.unwrap();
+        s.flush().await.unwrap();
+        let mut from_s = vec![0u8; 11];
+        tokio::io::AsyncReadExt::read_exact(&mut b, &mut from_s)
+            .await
+            .unwrap();
+        assert_eq!(&from_s, b"from-client");
+
+        // Read direction yields prefix first, then live stream bytes, across small reads.
+        b.write_all(b"stream-tail").await.unwrap();
+        b.flush().await.unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 7];
+        while got.len() < 111 {
+            let n = tokio::time::timeout(Duration::from_secs(1), s.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got.len(), 111);
+        assert_eq!(got[..100], prefix[..]);
+        assert_eq!(&got[100..], b"stream-tail");
+    }
 }
 

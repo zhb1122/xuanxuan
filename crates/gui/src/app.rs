@@ -2288,6 +2288,7 @@ mod tests {
             perm_cache: Some((Instant::now(), true, true)),
             dismissed_recent: Vec::new(),
             connect_notice: None,
+            updater: Updater::new(),
         }
     }
 

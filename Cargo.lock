@@ -3194,6 +3194,7 @@ dependencies = [
  "quinn",
  "rand 0.8.8",
  "rcgen",
+ "remotecraft-core",
  "remotecraft-nat",
  "reqwest",
  "rustls",
@@ -3204,6 +3205,7 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "uuid",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

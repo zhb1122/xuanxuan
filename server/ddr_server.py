@@ -44,20 +44,23 @@ from pathlib import Path
 
 from aiohttp import web
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 PASSWORD_N = 16384  # scrypt cost, as the official service
-ONLINE_TTL = 45.0  # seconds without a heartbeat before a device counts as offline
-WAITING_TTL = 45.0  # an invitation the host has not picked up
-SESSION_TTL = 120.0  # a session only lives while the two sides swap candidates
-MAX_SESSIONS = 256
-MAX_DEVICE_SESSIONS = 4
+ONLINE_TTL = float(os.environ.get("DDR_ONLINE_TTL", "45"))  # seconds without a heartbeat before a device counts as offline
+WAITING_TTL = float(os.environ.get("DDR_WAITING_TTL", "45"))  # an invitation the host has not picked up
+SESSION_TTL = float(os.environ.get("DDR_SESSION_TTL", "150"))  # idle lifetime of a claimed session swapping candidates
+RELAY_IDLE_TIMEOUT = float(os.environ.get("DDR_RELAY_IDLE_TIMEOUT", "180"))  # kill dead relay pipes after this silence
+RELAY_CHUNK = 256 * 1024
+MAX_SESSIONS = int(os.environ.get("DDR_MAX_SESSIONS", "1024"))
+MAX_DEVICE_SESSIONS = int(os.environ.get("DDR_MAX_DEVICE_SESSIONS", "16"))
 MAX_BODY = 64 * 1024
 RATE_WINDOW = 60.0
-IP_ATTEMPTS = 20  # connection attempts per address per minute
-DEVICE_ATTEMPTS = 10  # attempts at one device per minute, all addresses together
-DEVICE_DAILY_FAILURES = 20  # wrong access codes one device accepts per DEVICE_FAILURE_WINDOW
-DEVICE_FAILURE_WINDOW = 3 * 3600
-REGISTRATIONS_PER_IP = 10  # per minute
+IP_REQUEST_LIMIT = int(os.environ.get("DDR_IP_REQUEST_LIMIT", "300"))  # total create_session calls per IP per minute
+IP_ATTEMPTS = int(os.environ.get("DDR_IP_FAIL_LIMIT", "60"))  # WRONG-code attempts per address per minute
+DEVICE_ATTEMPTS = int(os.environ.get("DDR_DEVICE_FAIL_LIMIT", "30"))  # WRONG-code attempts at one device per minute
+DEVICE_DAILY_FAILURES = int(os.environ.get("DDR_DEVICE_FAILURES", "30"))  # wrong access codes one device accepts per DEVICE_FAILURE_WINDOW
+DEVICE_FAILURE_WINDOW = float(os.environ.get("DDR_DEVICE_FAILURE_WINDOW", str(3 * 3600)))
+REGISTRATIONS_PER_IP = int(os.environ.get("DDR_REG_LIMIT", "60"))  # per minute
 UDP_TOKEN_HEX = re.compile(r"[0-9a-f]{32}\Z")
 STATE = web.AppKey("state", object)
 
@@ -186,9 +189,14 @@ class Session:
     claimed: bool = False
     udp_host: dict | None = None
     udp_viewer: dict | None = None
+    last_active: float = field(default_factory=time.monotonic)
     relay_conns: dict = field(default_factory=dict)
     relay_event: object | None = None
-    relay_active: bool = False
+    bytes_relayed: int = 0
+
+    @property
+    def relay_active(self) -> bool:
+        return bool(self.relay_conns)
 
 
 class State:
@@ -203,7 +211,8 @@ class State:
         self.accept_code: dict[str, bool] = {}
         self.attempts: dict[str, deque] = {}
         self.failures: dict[str, deque] = {}
-        self.password_slots = asyncio.Semaphore(4)
+        self.password_slots = asyncio.Semaphore(int(os.environ.get("DDR_SCRYPT_SLOTS", "2")))
+        self.auth_fail_count = 0
         self.dummy_salt = secrets.token_bytes(16)
         self.dummy_digest = password_hash("not-a-real-code", self.dummy_salt)
         self.last_prune = 0.0
@@ -212,8 +221,9 @@ class State:
         seen = self.online.get(code)
         return seen is not None and time.monotonic() - seen < ONLINE_TTL
 
-    def allowed(self, keys: list[tuple[str, int]]) -> bool:
-        """Counts one attempt under every key, unless one of them is already at its limit."""
+    def allowed(self, keys: list[tuple[str, int]], commit: bool = True) -> bool:
+        """With commit=True counts one attempt under every key, unless one is already at its limit.
+        With commit=False only inspects current usage without recording a hit."""
         now = time.monotonic()
         if now - self.last_prune >= 1:
             self.last_prune = now
@@ -221,14 +231,16 @@ class State:
                 del self.attempts[key]
         queues = []
         for key, limit in keys:
-            q = self.attempts.setdefault(key, deque())
-            while q and now - q[0] >= RATE_WINDOW:
-                q.popleft()
-            if len(q) >= limit:
+            q = self.attempts.get(key)
+            if q is not None:
+                while q and now - q[0] >= RATE_WINDOW:
+                    q.popleft()
+            if q is not None and len(q) >= limit:
                 return False
-            queues.append(q)
-        for q in queues:
-            q.append(now)
+            queues.append(q if q is not None else self.attempts.setdefault(key, deque()))
+        if commit:
+            for q in queues:
+                q.append(now)
         return True
 
     def device_failures_allowed(self, code: str) -> bool:
@@ -247,16 +259,39 @@ class State:
         async with self.password_slots:
             return await asyncio.to_thread(password_hash, password, salt)
 
+    def drop_session(self, sid: str) -> None:
+        session = self.sessions.pop(sid, None)
+        if session is None:
+            return
+        for _r, w in list(session.relay_conns.values()):
+            try:
+                w.close()
+            except Exception:
+                pass
+        session.relay_conns.clear()
+        session.relay_event = None
+
     def expire(self) -> None:
         now = time.monotonic()
-        for sid in [s.session_id for s in self.sessions.values()
-                    if not s.relay_active
-                    and now - s.created_at >= (SESSION_TTL if s.claimed else WAITING_TTL)]:
-            del self.sessions[sid]
+        for sid, s in list(self.sessions.items()):
+            if s.relay_conns:
+                ttl = RELAY_IDLE_TIMEOUT
+            elif s.claimed:
+                ttl = SESSION_TTL
+            else:
+                ttl = WAITING_TTL
+            if now - s.last_active >= ttl:
+                self.drop_session(sid)
 
 
-def error(status: int, message: str) -> web.Response:
-    return web.json_response({"error": message}, status=status)
+def error(status: int, message: str, code: str | None = None, retry_after: int | None = None) -> web.Response:
+    payload = {"error": message}
+    if code is not None:
+        payload["code"] = code
+    headers = {}
+    if retry_after is not None:
+        headers["Retry-After"] = str(retry_after)
+    return web.json_response(payload, status=status, headers=headers)
 
 
 def bearer(request: web.Request) -> str:
@@ -297,10 +332,10 @@ async def stun_servers(request: web.Request) -> web.Response:
     shown = f"[{host}]" if ":" in host else host
     servers = [f"{shown}:{state.stun_port}"]
     servers += [
+        "stun.qq.com:3478",
         "stun.miwifi.com:3478",
         "stun.chat.bilibili.com:3478",
         "stun.cloudflare.com:3478",
-        "stun.l.google.com:19302",
     ]
     return web.json_response({"servers": servers})
 
@@ -407,6 +442,7 @@ async def pending(request: web.Request) -> web.Response:
     for session in state.sessions.values():
         if session.device_code == device["device_code"] and not session.claimed:
             session.claimed = True
+            session.last_active = time.monotonic()
             tickets.append({"session_id": session.session_id, "host_token": session.host_token,
                             "udp_control": True, "relay": True, "relay_port": state.relay_port})
     return web.json_response(tickets)
@@ -416,37 +452,62 @@ async def create_session(request: web.Request) -> web.Response:
     state = request.app[STATE]
     data = await body(request)
     code, password = data.get("device_code"), data.get("access_password")
+    ip_key = rate_key(request.remote or "")
+    state.expire()
+
+    # 1) Generous total request ceiling per IP (protects scrypt CPU even from heavy retry loops).
+    if not state.allowed([(f"req:{ip_key}", IP_REQUEST_LIMIT)]):
+        print(f"[ddr] 429 rate_limited (total) ip={ip_key}", flush=True)
+        return error(429, "too many attempts", code="rate_limited", retry_after=30)
+
+    fail_keys = [(f"ipfail:{ip_key}", IP_ATTEMPTS)]
+    if isinstance(code, str) and len(code) == 9 and code.isascii() and code.isdigit():
+        fail_keys.append((f"devfail:{code}", DEVICE_ATTEMPTS))
+
+    # 2) Brute-force budgets only count WRONG codes — successful reconnects never get throttled.
+    if not state.allowed(fail_keys, commit=False):
+        print(f"[ddr] 429 too_many_attempts (fail window) code={code} ip={ip_key}", flush=True)
+        return error(429, "too many attempts", code="too_many_attempts", retry_after=60)
+
     if not isinstance(code, str) or len(code) != 9 or not code.isascii() or not code.isdigit():
+        state.allowed(fail_keys)
+        state.auth_fail_count += 1
         return error(401, "connection denied")
     device = state.store.get(code)
-    keys = [(f"ip:{rate_key(request.remote or '')}", IP_ATTEMPTS)]
-    if device is not None:
-        keys.append((f"dev:{code}", DEVICE_ATTEMPTS))
-    if not state.allowed(keys):
-        return error(429, "too many attempts")
+    if device is not None and not state.device_failures_allowed(code):
+        print(f"[ddr] 429 too_many_failures (3h budget) code={code} ip={ip_key}", flush=True)
+        return error(429, "too many attempts", code="too_many_failures", retry_after=300)
     if not isinstance(password, str):
+        state.allowed(fail_keys)
+        state.auth_fail_count += 1
         return error(401, "connection denied")
     norm = normalize_access_code(password)
     if not 1 <= len(norm) <= 128:
+        state.allowed(fail_keys)
+        state.auth_fail_count += 1
         return error(401, "connection denied")
-    if device is not None and not state.device_failures_allowed(code):
-        return error(429, "too many attempts")
     # The same work whether or not the device exists.
     salt = device["password_salt"] if device else state.dummy_salt
     expected = device["password_hash"] if device else state.dummy_digest
     actual = await state.derive(norm, salt)
     available = device is not None and state.is_online(code) and state.accept_code.get(code, True)
     if not hmac.compare_digest(actual, expected):
+        state.allowed(fail_keys)
+        state.auth_fail_count += 1
         # Offline or not taking codes, the stored hash is a random lock value: even the right
         # code lands here, and counting it would lock the device after access is turned on.
         if available:
             state.record_failure(code)
         return error(401, "connection denied")
     if not available:
-        return error(401, "connection denied")
-    state.expire()
+        reason = "device_missing" if device is None else ("offline" if not state.is_online(code) else "accept_disabled")
+        state.auth_fail_count += 1
+        print(f"[ddr] connect refused ({reason}) code={code} ip={ip_key}", flush=True)
+        return error(401, "connection denied", code=reason)
+
     if len(state.sessions) >= MAX_SESSIONS or sum(s.device_code == code for s in state.sessions.values()) >= MAX_DEVICE_SESSIONS:
-        return error(429, "session capacity reached")
+        print(f"[ddr] 429 session_capacity code={code} ip={ip_key} total_sessions={len(state.sessions)}", flush=True)
+        return error(429, "session capacity reached", code="session_capacity", retry_after=15)
     session = Session(secrets.token_urlsafe(24), code, secrets.token_urlsafe(32), secrets.token_urlsafe(32))
     state.sessions[session.session_id] = session
     print(f"[ddr] create_session sid={session.session_id[:6]} device={code} viewer_ip={request.remote}", flush=True)
@@ -488,6 +549,7 @@ async def post_udp(request: web.Request) -> web.Response:
     except ValueError:
         return error(400, "invalid udp offer")
     setattr(session, f"udp_{role}", {"candidates": clean, "token": token})
+    session.last_active = time.monotonic()
     print(f"[ddr] udp_offer sid={session.session_id[:6]} role={role} ip={request.remote} candidates={clean}", flush=True)
     return web.json_response({"ok": True})
 
@@ -497,6 +559,7 @@ async def get_udp(request: web.Request) -> web.Response:
     session, role = session_role(state, request)
     if session is None:
         return error(401, "not authorized")
+    session.last_active = time.monotonic()
     peer = session.udp_viewer if role == "host" else session.udp_host
     if peer is None:
         return web.json_response({"ready": False, "candidates": [], "token": None})
@@ -508,11 +571,14 @@ class StunProtocol(asyncio.DatagramProtocol):
 
     MAGIC = 0x2112A442
 
+    def __init__(self) -> None:
+        self.queries = 0
+
     def connection_made(self, transport):
         self.transport = transport
 
     def datagram_received(self, data: bytes, addr) -> None:
-        print(f"[ddr-stun] query from {addr[0]}:{addr[1]}", flush=True)
+        self.queries += 1
         reply = stun_reply(data, addr[0], addr[1])
         if reply is not None:
             self.transport.sendto(reply, addr)
@@ -556,10 +622,14 @@ async def wg_register(request: web.Request) -> web.Response:
     if not isinstance(pub, str) or not WG_PUB_RE.match(pub):
         return error(400, "invalid public key")
     name = re.sub(r"[^A-Za-z0-9._-]", "", name)[:32] or "pc"
-    proc = await asyncio.create_subprocess_exec(
-        "/usr/local/bin/wg-peer.py", "add", name, pub,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-    out, _err = await proc.communicate()
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "/usr/local/bin/wg-peer.py", "add", name, pub,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        out, _err = await asyncio.wait_for(proc.communicate(), 10.0)
+    except Exception as exc:
+        print(f"[ddr] wg_register exec error: {exc}", flush=True)
+        return error(500, "wg peer registration failed")
     if proc.returncode != 0:
         print(f"[ddr] wg_register failed rc={proc.returncode} err={_err.decode(errors='replace')[:300]}", flush=True)
         return error(500, "wg peer registration failed")
@@ -573,84 +643,89 @@ async def wg_register(request: web.Request) -> web.Response:
 
 async def handle_relay(reader, writer, state: "State") -> None:
     """Pair the host and viewer of one session on the TLS relay and pipe bytes both ways."""
+    session = None
+    registered = False
+    peer_writer = None
     try:
         sid_line = await asyncio.wait_for(reader.readline(), 10.0)
         tok_line = await asyncio.wait_for(reader.readline(), 10.0)
-    except Exception:
-        try:
+        sid = sid_line.decode("utf-8", "replace").strip()
+        tok = tok_line.decode("utf-8", "replace").strip()
+        state.expire()
+        session = state.sessions.get(sid)
+        role = None
+        if session is not None and tok:
+            if hmac.compare_digest(tok.encode(), session.host_token.encode()):
+                role = "host"
+            elif hmac.compare_digest(tok.encode(), session.viewer_token.encode()):
+                role = "viewer"
+        if session is None or role is None or role in session.relay_conns:
             writer.close()
+            return
+
+        session.relay_conns[role] = (reader, writer)
+        registered = True
+        session.last_active = time.monotonic()
+        try:
+            writer.transport.set_write_buffer_limits(low=64 * 1024, high=4 * 1024 * 1024)
         except Exception:
             pass
-        return
-    sid = sid_line.decode("utf-8", "replace").strip()
-    tok = tok_line.decode("utf-8", "replace").strip()
-    state.expire()
-    session = state.sessions.get(sid)
-    role = None
-    if session is not None and tok:
-        if hmac.compare_digest(tok.encode(), session.host_token.encode()):
-            role = "host"
-        elif hmac.compare_digest(tok.encode(), session.viewer_token.encode()):
-            role = "viewer"
-    if session is None or role is None:
+        print(f"[ddr-relay] {role} connected sid={sid[:6]} peers={len(session.relay_conns)}", flush=True)
         try:
-            writer.close()
-        except Exception:
-            pass
-        return
-    if role in session.relay_conns:
-        try:
-            writer.close()
-        except Exception:
-            pass
-        return
-    session.relay_conns[role] = (reader, writer)
-    session.relay_active = True
-    print(f"[ddr-relay] {role} connected sid={sid[:6]} peers={len(session.relay_conns)}", flush=True)
-    if len(session.relay_conns) == 2:
-        if session.relay_event is not None:
-            session.relay_event.set()
-    else:
-        session.relay_event = asyncio.Event()
-        try:
-            await asyncio.wait_for(session.relay_event.wait(), 30.0)
-        except asyncio.TimeoutError:
-            session.relay_conns.pop(role, None)
+            if len(session.relay_conns) < 2:
+                if session.relay_event is None:
+                    session.relay_event = asyncio.Event()
+                await asyncio.wait_for(session.relay_event.wait(), 30.0)
+            peer_role = "viewer" if role == "host" else "host"
+            peer = session.relay_conns.get(peer_role)
+            mine = session.relay_conns.get(role)
+            if peer is None or mine is None:
+                return
+            if session.relay_event is not None:
+                session.relay_event.set()
+            peer_writer = peer[1]
             try:
-                writer.close()
+                peer_writer.transport.set_write_buffer_limits(low=64 * 1024, high=4 * 1024 * 1024)
             except Exception:
                 pass
+        except asyncio.TimeoutError:
+            print(f"[ddr-relay] pairing timeout sid={sid[:6]} role={role}", flush=True)
             return
-    peer_role = "viewer" if role == "host" else "host"
-    peer = session.relay_conns.get(peer_role)
-    mine = session.relay_conns.get(role)
-    if peer is None or mine is None:
+
+        pump_start = time.monotonic()
+        count = 0
         try:
-            writer.close()
+            while True:
+                data = await asyncio.wait_for(reader.read(RELAY_CHUNK), timeout=RELAY_IDLE_TIMEOUT)
+                if not data:
+                    break
+                count += len(data)
+                session.last_active = time.monotonic()
+                peer_writer.write(data)
+                await peer_writer.drain()
         except Exception:
             pass
-        return
-    peer_writer = peer[1]
-    try:
-        while True:
-            data = await reader.read(65536)
-            if not data:
-                break
-            peer_writer.write(data)
-            await peer_writer.drain()
+        finally:
+            session.bytes_relayed += count
+            print(f"[ddr-relay] {role} closed sid={session.session_id[:6]} dur={time.monotonic() - pump_start:.1f}s bytes={count}", flush=True)
     except Exception:
         pass
     finally:
-        try:
-            peer_writer.close()
-        except Exception:
-            pass
-        if session.relay_conns.get(role, (None, None))[0] is reader:
-            session.relay_conns.pop(role, None)
+        if session is not None and registered and role is not None:
+            if session.relay_conns.get(role, (None, None))[0] is reader:
+                session.relay_conns.pop(role, None)
+        if peer_writer is not None:
+            try:
+                peer_writer.close()
+            except Exception:
+                pass
         try:
             writer.close()
         except Exception:
             pass
+        # Release the session slot once the relay connection(s) have ended so slots never leak.
+        if session is not None and not session.relay_conns and state.sessions.get(session.session_id) is session:
+            state.drop_session(session.session_id)
 
 
 def create_app(state: State) -> web.Application:
@@ -697,29 +772,56 @@ async def serve() -> None:
         raise SystemExit("DDR_TLS_CERT and DDR_TLS_KEY are required unless DDR_BIND is a loopback address")
 
     loop = asyncio.get_running_loop()
+    stun_transports = []
+    chosen_stun_port = None
     for family, host in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
         try:
             sock = socket.socket(family, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             if family == socket.AF_INET6:
                 sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-            sock.bind((host, stun_port))
-            await loop.create_datagram_endpoint(StunProtocol, sock=sock)
+            bind_port = stun_port if chosen_stun_port is None else chosen_stun_port
+            sock.bind((host, bind_port))
+            proto = StunProtocol()
+            transport, _ = await loop.create_datagram_endpoint(lambda: proto, sock=sock)
+            stun_transports.append(transport)
+            bound_port = sock.getsockname()[1]
+            if chosen_stun_port is None:
+                chosen_stun_port = bound_port
+                state.stun_port = bound_port
         except OSError as exc:
-            print(f"STUN on {host}:{stun_port} unavailable: {exc}")
+            print(f"STUN on {host}:{stun_port} unavailable: {exc}", flush=True)
 
     runner = web.AppRunner(create_app(state), access_log=None)
     await runner.setup()
     await web.TCPSite(runner, bind, port, ssl_context=tls).start()
-    print(f"璇璇 server {VERSION} on {'https' if tls else 'http'}://{bind}:{port}, STUN udp/{stun_port}")
+    print(f"璇璇 server {VERSION} on {'https' if tls else 'http'}://{bind}:{port}, STUN udp/{state.stun_port}", flush=True)
     if tls is not None and relay_port > 0:
         async def _relay_client(reader, writer):
             await handle_relay(reader, writer, state)
         await asyncio.start_server(_relay_client, bind, relay_port, ssl=tls)
-        print(f"relay on tls://{bind}:{relay_port}")
-    while True:
-        await asyncio.sleep(30)
-        state.expire()
+        print(f"relay on tls://{bind}:{relay_port}", flush=True)
+    try:
+        tick = 0
+        while True:
+            await asyncio.sleep(30)
+            state.expire()
+            tick += 1
+            if tick >= 10:
+                tick = 0
+                active_relays = sum(1 for s in state.sessions.values() if s.relay_active)
+                if state.sessions or state.auth_fail_count:
+                    print(f"[ddr] stats sessions={len(state.sessions)} active_relays={active_relays} auth_fails_5m={state.auth_fail_count}", flush=True)
+                    state.auth_fail_count = 0
+    finally:
+        for t in stun_transports:
+            t.close()
 
 
 if __name__ == "__main__":
+    try:
+        import uvloop  # type: ignore
+        uvloop.install()
+    except ImportError:
+        pass
     asyncio.run(serve())

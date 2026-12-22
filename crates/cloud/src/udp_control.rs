@@ -102,6 +102,11 @@ fn transport_config() -> Arc<quinn::TransportConfig> {
     t.stream_receive_window(quinn::VarInt::from_u32(8 * 1024 * 1024));
     t.receive_window(quinn::VarInt::from_u32(16 * 1024 * 1024));
     t.send_window(16 * 1024 * 1024);
+    // BBR keeps real-time video flowing without Cubic's sawtooth buffer-filling spikes;
+    // a 1MB initial congestion window avoids slow-start ramping stalls on keyframe bursts.
+    let mut bbr = quinn::congestion::BbrConfig::default();
+    bbr.initial_window(1024 * 1024);
+    t.congestion_controller_factory(Arc::new(bbr));
     t.max_concurrent_uni_streams(quinn::VarInt::from_u32(0));
     t.max_concurrent_bidi_streams(quinn::VarInt::from_u32(1));
     Arc::new(t)
@@ -147,15 +152,39 @@ fn tune_quic_udp_socket_buffers(sock: &std::net::UdpSocket) {
     }
 }
 
+#[cfg(windows)]
+fn tune_quic_udp_socket_buffers(sock: &std::net::UdpSocket) {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{setsockopt, SO_RCVBUF, SO_SNDBUF, SOL_SOCKET};
+    let raw = sock.as_raw_socket() as _;
+    for target in [8 * 1024 * 1024i32, 4 * 1024 * 1024, 2 * 1024 * 1024] {
+        let ptr = (&target as *const i32).cast::<u8>();
+        let len = std::mem::size_of::<i32>() as i32;
+        unsafe {
+            let r1 = setsockopt(raw, SOL_SOCKET, SO_RCVBUF, ptr, len);
+            let r2 = setsockopt(raw, SOL_SOCKET, SO_SNDBUF, ptr, len);
+            if r1 == 0 && r2 == 0 {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn tune_quic_udp_socket_buffers(_sock: &std::net::UdpSocket) {}
+
 fn endpoint_on(
     sock: tokio::net::UdpSocket,
     server: Option<quinn::ServerConfig>,
 ) -> Result<quinn::Endpoint, CloudError> {
     let std_sock = sock.into_std().map_err(|e| format!("UDP 套接字转换失败：{e}"))?;
-    #[cfg(unix)]
     tune_quic_udp_socket_buffers(&std_sock);
+    // 1380 leaves headroom for PPPoE (1492) and common VPN encapsulations so large UDP
+    // datagrams never trigger IP fragmentation or PMTU blackholes.
+    let mut ep_cfg = quinn::EndpointConfig::default();
+    let _ = ep_cfg.max_udp_payload_size(1380);
     quinn::Endpoint::new(
-        quinn::EndpointConfig::default(),
+        ep_cfg,
         server,
         std_sock,
         Arc::new(quinn::TokioRuntime),
@@ -318,43 +347,54 @@ pub(crate) async fn viewer_connect(
         return Err("UDP 打洞失败".to_string().into());
     }
     let client = quic_client_config(tls)?;
-    let mut last_error: CloudError = "UDP 打洞通道没有建立".to_string().into();
+    // Race all punched paths (LAN, IPv6, IPv4 WAN) concurrently: the lowest-RTT working path
+    // wins in ~1 RTT instead of paying a full handshake timeout per failed candidate in series.
+    let token = mine.token;
+    let mut tasks = tokio::task::JoinSet::new();
     for path in paths {
         let addr = path.addr;
-        let endpoint = endpoint_on(path.sock, None)?;
-        let connecting = match endpoint.connect_with(client.clone(), addr, "remotecraft") {
-            Ok(c) => c,
-            Err(e) => {
-                last_error = format!("QUIC 连接失败：{e}").into();
-                continue;
-            }
-        };
-        let conn = match tokio::time::timeout(QUIC_HANDSHAKE_TIMEOUT, connecting).await {
-            Ok(Ok(conn)) => conn,
-            Ok(Err(e)) => {
-                last_error = format!("设备证书校验或 QUIC 握手失败：{e}").into();
-                continue;
-            }
-            Err(_) => {
-                last_error = "QUIC 握手超时".to_string().into();
-                continue;
-            }
-        };
-        let (mut send, recv) = match conn.open_bi().await {
-            Ok(s) => s,
-            Err(e) => {
-                last_error = format!("QUIC 打开数据流失败：{e}").into();
-                continue;
-            }
-        };
-        // Proves this connection is the session's viewer (see the module comment).
-        if let Err(e) = send.write_all(&mine.token).await {
-            last_error = format!("QUIC 发送失败：{e}").into();
-            continue;
-        }
-        return Ok((QuicControlStream { send, recv, _conn: conn, _endpoint: endpoint }, addr));
+        let client = client.clone();
+        tasks.spawn(async move {
+            let endpoint = endpoint_on(path.sock, None)?;
+            let connecting = endpoint
+                .connect_with(client, addr, "remotecraft")
+                .map_err(|e| format!("QUIC 连接失败：{e}"))?;
+            let conn = tokio::time::timeout(QUIC_HANDSHAKE_TIMEOUT, connecting)
+                .await
+                .map_err(|_| "QUIC 握手超时".to_string())?
+                .map_err(|e| format!("设备证书校验或 QUIC 握手失败：{e}"))?;
+            let (mut send, recv) = conn
+                .open_bi()
+                .await
+                .map_err(|e| format!("QUIC 打开数据流失败：{e}"))?;
+            // Proves this connection is the session's viewer (see the module comment).
+            send.write_all(&token)
+                .await
+                .map_err(|e| format!("QUIC 发送失败：{e}"))?;
+            Ok::<_, CloudError>((QuicControlStream { send, recv, _conn: conn, _endpoint: endpoint }, addr))
+        });
     }
-    Err(last_error)
+    let mut last_error: CloudError = "UDP 打洞通道没有建立".to_string().into();
+    let result = tokio::time::timeout(
+        QUIC_HANDSHAKE_TIMEOUT + Duration::from_secs(2),
+        async {
+            while let Some(joined) = tasks.join_next().await {
+                match joined {
+                    Ok(Ok(found)) => return Some(found),
+                    Ok(Err(e)) => last_error = e,
+                    Err(e) => last_error = format!("QUIC 任务异常：{e}"),
+                }
+            }
+            None
+        },
+    )
+    .await;
+    tasks.abort_all();
+    match result {
+        Ok(Some(found)) => Ok(found),
+        Ok(None) => Err(last_error),
+        Err(_) => Err("等待 UDP 打洞通道建立超时".to_string().into()),
+    }
 }
 
 fn constant_time_eq(a: &[u8; 16], b: &[u8; 16]) -> bool {

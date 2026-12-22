@@ -693,7 +693,7 @@ impl CloudPanel {
 
         let mut command = Command::new(find_host_binary());
         command.arg("--cloud");
-        command.args(["--fps", "60", "--bitrate", "6000000"]);
+        command.args(["--fps", "60", "--bitrate", "10000000"]);
         command.env("RC_STATE_DIR", &self.state_dir);
         command.env("RC_DAEMON_MANAGED", "1");
         if self.device_code.is_none() {

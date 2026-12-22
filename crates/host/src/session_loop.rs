@@ -10,6 +10,7 @@ use remotecraft_core::{
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -195,7 +196,7 @@ where
     let bitrate = if params.bitrate > 0 {
         params.bitrate
     } else {
-        6_000_000
+        10_000_000
     };
 
     let hello = Message::Hello(Hello {
@@ -225,11 +226,45 @@ where
     });
     write_frame(&mut writer, &vcfg).await?;
 
-    let (msg_tx, mut msg_rx) = tokio::sync::mpsc::channel::<Message>(64);
+    // Separate control messages from video so input/pong/clipboard replies never queue behind
+    // video frames. Video uses a latest-only watch slot: slow network drops stale unsent frames
+    // instead of building a multi-second backlog, and dropped P-frames trigger a forced IDR.
+    let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::channel::<Message>(128);
+    let (vid_tx, mut vid_rx) = tokio::sync::watch::channel::<Option<(u64, Arc<Message>)>>(None);
+    let need_keyframe = Arc::new(AtomicBool::new(true));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+
+    let writer_need_key = need_keyframe.clone();
     let write_task = tokio::spawn(async move {
-        while let Some(msg) = msg_rx.recv().await {
-            if write_frame(&mut writer, &msg).await.is_err() {
-                break;
+        let mut last_vid_seq = 0u64;
+        loop {
+            tokio::select! {
+                biased;
+                m = ctrl_rx.recv() => {
+                    match m {
+                        Some(msg) => {
+                            if write_frame(&mut writer, &msg).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                res = vid_rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                    let item = vid_rx.borrow_and_update().clone();
+                    if let Some((seq, msg)) = item {
+                        if last_vid_seq != 0 && seq != last_vid_seq.wrapping_add(1) {
+                            writer_need_key.store(true, Ordering::Relaxed);
+                        }
+                        last_vid_seq = seq;
+                        if write_frame(&mut writer, msg.as_ref()).await.is_err() {
+                            break;
+                        }
+                    }
+                }
             }
         }
     });
@@ -239,8 +274,8 @@ where
     ));
 
     let (switch_tx, mut switch_rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
-    let pong_tx = msg_tx.clone();
-    let ack_tx = msg_tx.clone();
+    let pong_tx = ctrl_tx.clone();
+    let ack_tx = ctrl_tx.clone();
     let read_clip = clip_sync.clone();
     let read_task = tokio::spawn(async move {
         let backend = default_input_backend();
@@ -282,9 +317,13 @@ where
 
     let synthetic = params.synthetic;
     let cap_clip = clip_sync.clone();
-    let cap_tx = msg_tx;
+    let cap_ctrl_tx = ctrl_tx;
+    let cap_need_key = need_keyframe;
+    let cap_stop = stop_flag.clone();
     let capture_handle = tokio::task::spawn_blocking(move || {
-        let mut capturer = Capturer::with_display(raw_w, raw_h, synthetic, display_id);
+        // Capture directly at encoder dimensions: DXGI/GDI scaler does bilinear scaling in
+        // BGRA and hands us `(bgra, is_static)` without a second RGB nearest resize.
+        let mut capturer = Capturer::with_display(enc_w, enc_h, synthetic, display_id);
         let mut encoder = match BasicH264Encoder::new(enc_w, enc_h, fps, bitrate) {
             Ok(e) => e,
             Err(err) => {
@@ -292,16 +331,20 @@ where
                 return;
             }
         };
-        let frame_interval = Duration::from_millis((1000 / u64::from(fps)).max(8));
+        let frame_interval = Duration::from_micros((1_000_000u64 / u64::from(fps.max(1))).max(4000));
         let start = Instant::now();
         let mut epoch = 0u64;
+        let mut seq = 1u64;
+        let mut last_sent = Instant::now() - Duration::from_secs(3);
         let mut last_clip_poll = Instant::now() - Duration::from_secs(1);
 
         loop {
+            if cap_stop.load(Ordering::Relaxed) {
+                break;
+            }
             let tick_start = Instant::now();
             while let Ok(next_disp) = switch_rx.try_recv() {
                 display_id = next_disp;
-                capturer = Capturer::with_display(0, 0, synthetic, display_id);
                 let (nw, nh) = screen_size();
                 let (ew, eh) = clamp_even_dimensions(nw, nh);
                 if let Ok(new_enc) = BasicH264Encoder::new(ew, eh, fps, bitrate) {
@@ -310,12 +353,14 @@ where
                     encoder = new_enc;
                     encoder.force_intra_frame();
                     epoch = epoch.wrapping_add(1);
-                    let _ = cap_tx.blocking_send(Message::DisplayChanged {
+                    capturer = Capturer::with_display(enc_w, enc_h, synthetic, display_id);
+                    let _ = cap_ctrl_tx.blocking_send(Message::DisplayChanged {
                         display_id,
                         width: enc_w,
                         height: enc_h,
                         epoch,
                     });
+                    last_sent = Instant::now() - Duration::from_secs(3);
                 }
             }
 
@@ -326,7 +371,7 @@ where
                     .as_mut()
                     .and_then(|cs| cs.poll().ok().flatten());
                 if let Some(update) = update {
-                    if cap_tx
+                    if cap_ctrl_tx
                         .blocking_send(Message::ClipboardUpdate(update))
                         .is_err()
                     {
@@ -335,21 +380,54 @@ where
                 }
             }
 
-            if let Ok(rgb) = capturer.capture() {
-                let (cw, ch) = capturer_dimensions(&rgb, raw_w, raw_h);
-                if let Ok((data, is_keyframe)) = encoder.encode_rgb(&rgb, cw, ch) {
-                    let vf = Message::VideoFrame(VideoFrame {
-                        data,
-                        pts: start.elapsed().as_millis() as i64,
-                        is_keyframe,
-                        width: enc_w,
-                        height: enc_h,
-                        display_epoch: epoch,
-                    });
-                    if cap_tx.blocking_send(vf).is_err() {
-                        break;
+            #[cfg(target_os = "windows")]
+            let encoded = match capturer.capture_bgra_scaled(enc_w, enc_h) {
+                Ok((bgra, is_static)) => {
+                    let want_key = cap_need_key.load(Ordering::Relaxed);
+                    // Skip unchanged frames (saves CPU and uplink on idle desktop); send a
+                    // refresh at least every 2s, and immediately when a keyframe is needed.
+                    if is_static && !want_key && last_sent.elapsed() < Duration::from_secs(2) {
+                        None
+                    } else {
+                        if cap_need_key.swap(false, Ordering::Relaxed) {
+                            encoder.force_intra_frame();
+                        }
+                        encoder
+                            .encode_bgra(&bgra, enc_w, enc_h)
+                            .ok()
                     }
                 }
+                Err(err) => {
+                    tracing::debug!("capture: {err}");
+                    None
+                }
+            };
+            #[cfg(not(target_os = "windows"))]
+            let encoded = match capturer.capture() {
+                Ok(rgb) => {
+                    let (cw, ch) = capturer_dimensions(&rgb, enc_w, enc_h);
+                    if cap_need_key.swap(false, Ordering::Relaxed) {
+                        encoder.force_intra_frame();
+                    }
+                    encoder.encode_rgb(&rgb, cw, ch).ok()
+                }
+                Err(_) => None,
+            };
+
+            if let Some((data, is_keyframe)) = encoded {
+                let vf = Message::VideoFrame(VideoFrame {
+                    data,
+                    pts: start.elapsed().as_millis() as i64,
+                    is_keyframe,
+                    width: enc_w,
+                    height: enc_h,
+                    display_epoch: epoch,
+                });
+                if vid_tx.send(Some((seq, Arc::new(vf)))).is_err() {
+                    break;
+                }
+                seq = seq.wrapping_add(1);
+                last_sent = Instant::now();
             }
 
             let spent = tick_start.elapsed();
@@ -360,11 +438,13 @@ where
     });
 
     let _ = read_task.await;
+    stop_flag.store(true, Ordering::Relaxed);
     capture_handle.abort();
     write_task.abort();
     Ok(())
 }
 
+#[cfg(not(target_os = "windows"))]
 fn capturer_dimensions(rgb: &[u8], fallback_w: u32, fallback_h: u32) -> (u32, u32) {
     let expected = (fallback_w as usize) * (fallback_h as usize) * 3;
     if expected > 0 && rgb.len() == expected {

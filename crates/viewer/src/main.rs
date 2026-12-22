@@ -20,7 +20,6 @@ use remotecraft_core::{clipboard, read_frame, write_frame, InputEvent, Message};
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -136,14 +135,15 @@ struct Cli {
 struct FrameUpdate {
     width: u32,
     height: u32,
-    rgb: Vec<u8>,
+    rgba: Vec<u8>,
 }
 
 struct ViewerWindowApp {
     title_done: bool,
     window_title: String,
     allow_input: bool,
-    frame_rx: mpsc::Receiver<FrameUpdate>,
+    frame_slot: Arc<Mutex<Option<FrameUpdate>>>,
+    free_bufs_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     out_tx: tokio::sync::mpsc::UnboundedSender<Message>,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
     texture: Option<TextureHandle>,
@@ -216,19 +216,21 @@ impl eframe::App for ViewerWindowApp {
             .map(|g| g.clone())
             .unwrap_or_default();
 
-        let mut latest: Option<FrameUpdate> = None;
-        while let Ok(f) = self.frame_rx.try_recv() {
-            latest = Some(f);
-        }
+        let latest = self.frame_slot.lock().ok().and_then(|mut g| g.take());
         if let Some(f) = latest {
             self.video_size = (f.width, f.height);
-            let image = ColorImage::from_rgb([f.width as usize, f.height as usize], &f.rgb);
+            let image = ColorImage::from_rgba_unmultiplied(
+                [f.width as usize, f.height as usize],
+                &f.rgba,
+            );
             match &mut self.texture {
                 Some(tex) => tex.set(image, TextureOptions::LINEAR),
                 None => {
                     self.texture = Some(ctx.load_texture("remote_screen", image, TextureOptions::LINEAR));
                 }
             }
+            // Hand the decoded buffer back to the decoder pool for reuse (zero page faults).
+            let _ = self.free_bufs_tx.try_send(f.rgba);
         }
 
         CentralPanel::default()
@@ -270,7 +272,9 @@ impl eframe::App for ViewerWindowApp {
                 }
             });
 
-        ctx.request_repaint_after(Duration::from_millis(16));
+        // Fallback UI tick for input forwarding (125Hz) when the remote screen is idle;
+        // active frames trigger request_repaint() immediately on arrival from the network task.
+        ctx.request_repaint_after(Duration::from_millis(8));
     }
 }
 
@@ -401,7 +405,13 @@ fn main() -> anyhow::Result<()> {
     }
     println!("REMOTECRAFT_EVENT connected");
 
-    let (frame_tx, frame_rx) = mpsc::channel::<FrameUpdate>();
+    // Latest-only decoded frame slot: every received H.264 frame is decoded in order (so the
+    // reference chain never breaks -> no smearing), while the UI only ever presents the newest
+    // decoded picture. Replaced buffers are recycled straight back to the decoder.
+    let frame_slot: Arc<Mutex<Option<FrameUpdate>>> = Arc::new(Mutex::new(None));
+    let (free_bufs_tx, free_bufs_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+    // Pre-seed the pool so even the very first frame decodes into preallocated memory.
+    let _ = free_bufs_tx.try_send(vec![0u8; 1920 * 1080 * 4]);
     let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let clip_sync = Arc::new(Mutex::new(clipboard::ClipboardSync::general().ok()));
@@ -410,106 +420,6 @@ fn main() -> anyhow::Result<()> {
     if cli.control_stdin {
         spawn_stdin_watcher(shutdown_tx.clone());
     }
-
-    let net_shutdown_tx = shutdown_tx.clone();
-    let mut net_shutdown_rx = shutdown_rx.clone();
-    let net_clip = clip_sync.clone();
-    let net_status = transfer_status.clone();
-    rt.spawn(async move {
-        let (mut reader, mut writer) = tokio::io::split(stream);
-        let writer_task = tokio::spawn(async move {
-            let mut ping_tick = tokio::time::interval(Duration::from_secs(5));
-            let mut nonce = 1u64;
-            loop {
-                tokio::select! {
-                    Some(msg) = out_rx.recv() => {
-                        if write_frame(&mut writer, &msg).await.is_err() {
-                            break;
-                        }
-                    }
-                    _ = ping_tick.tick() => {
-                        nonce = nonce.wrapping_add(1);
-                        if write_frame(&mut writer, &Message::Ping { nonce }).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
-
-        let mut decoder = match BasicH264Decoder::new() {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("{e}");
-                let _ = net_shutdown_tx.send(true);
-                return;
-            }
-        };
-        let mut first_frame_emitted = false;
-        let mut frames_received = 0u64;
-        let mut bytes_received = 0u64;
-        let mut window_frames = 0u32;
-        let mut stats_mark = Instant::now();
-
-        loop {
-            tokio::select! {
-                _ = net_shutdown_rx.changed() => break,
-                res = read_frame(&mut reader) => {
-                    let Ok(msg) = res else { break; };
-                    match msg {
-                        Message::Hello(h) => {
-                            println!("REMOTECRAFT_CONFIG {} {} 60", h.screen_width, h.screen_height);
-                        }
-                        Message::VideoConfig(cfg) => {
-                            println!("REMOTECRAFT_CONFIG {} {} {}", cfg.width, cfg.height, cfg.fps);
-                        }
-                        Message::VideoFrame(vf) => {
-                            bytes_received += vf.data.len() as u64;
-                            if let Ok(Some((w, h, rgb))) = decoder.decode_to_rgb(&vf.data) {
-                                frames_received += 1;
-                                window_frames += 1;
-                                if !first_frame_emitted {
-                                    first_frame_emitted = true;
-                                    println!("REMOTECRAFT_EVENT first_frame");
-                                }
-                                let _ = frame_tx.send(FrameUpdate { width: w, height: h, rgb });
-                            }
-                            let elapsed = stats_mark.elapsed().as_secs_f64();
-                            if elapsed >= 1.0 {
-                                let fps = window_frames as f64 / elapsed;
-                                println!(
-                                    "REMOTECRAFT_STATS {{\"fps\":{fps:.1},\"frames_received\":{frames_received},\"bytes_received\":{bytes_received}}}"
-                                );
-                                window_frames = 0;
-                                stats_mark = Instant::now();
-                            }
-                        }
-                        Message::Bye => break,
-                        Message::ClipboardUpdate(cb) => {
-                            if let Ok(mut guard) = net_clip.lock() {
-                                if let Some(cs) = guard.as_mut() {
-                                    let _ = cs.apply(&cb);
-                                }
-                            }
-                        }
-                        Message::FileReceived { ok, message, .. } => {
-                            if let Ok(mut g) = net_status.lock() {
-                                *g = if ok {
-                                    format!("对方已收到：{message}")
-                                } else {
-                                    format!("发送失败：{message}")
-                                };
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        writer_task.abort();
-        println!("REMOTECRAFT_EVENT disconnected");
-        let _ = net_shutdown_tx.send(true);
-    });
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -527,15 +437,132 @@ fn main() -> anyhow::Result<()> {
     let app_name = title.clone();
     let app_clip = clip_sync.clone();
     let app_status = transfer_status.clone();
+    let rt_handle = rt.handle().clone();
+    let shutdown_tx_after = shutdown_tx.clone();
     let _ = eframe::run_native(
         &app_name,
         options,
-        Box::new(move |_cc| {
+        Box::new(move |cc| {
+            let egui_ctx = cc.egui_ctx.clone();
+            let mut net_shutdown_rx = shutdown_rx.clone();
+            let net_shutdown_tx = shutdown_tx.clone();
+            let net_clip = app_clip.clone();
+            let net_status = app_status.clone();
+            let net_slot = frame_slot.clone();
+            let net_free_tx = free_bufs_tx.clone();
+            let mut net_free_rx = free_bufs_rx;
+            rt_handle.spawn(async move {
+                let (mut reader, mut writer) = tokio::io::split(stream);
+                let writer_task = tokio::spawn(async move {
+                    let mut ping_tick = tokio::time::interval(Duration::from_secs(5));
+                    let mut nonce = 1u64;
+                    loop {
+                        tokio::select! {
+                            Some(msg) = out_rx.recv() => {
+                                if write_frame(&mut writer, &msg).await.is_err() {
+                                    break;
+                                }
+                            }
+                            _ = ping_tick.tick() => {
+                                nonce = nonce.wrapping_add(1);
+                                if write_frame(&mut writer, &Message::Ping { nonce }).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+
+                let mut decoder = match BasicH264Decoder::new() {
+                    Ok(d) => d,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        let _ = net_shutdown_tx.send(true);
+                        return;
+                    }
+                };
+                let mut first_frame_emitted = false;
+                let mut frames_received = 0u64;
+                let mut bytes_received = 0u64;
+                let mut window_frames = 0u32;
+                let mut stats_mark = Instant::now();
+
+                loop {
+                    tokio::select! {
+                        _ = net_shutdown_rx.changed() => break,
+                        res = read_frame(&mut reader) => {
+                            let Ok(msg) = res else { break; };
+                            match msg {
+                                Message::Hello(h) => {
+                                    println!("REMOTECRAFT_CONFIG {} {} 60", h.screen_width, h.screen_height);
+                                }
+                                Message::VideoConfig(cfg) => {
+                                    println!("REMOTECRAFT_CONFIG {} {} {}", cfg.width, cfg.height, cfg.fps);
+                                }
+                                Message::VideoFrame(vf) => {
+                                    bytes_received += vf.data.len() as u64;
+                                    let mut buf = net_free_rx.try_recv().unwrap_or_default();
+                                    if let Ok(Some((w, h))) = decoder.decode_into_rgba(&vf.data, &mut buf) {
+                                        frames_received += 1;
+                                        window_frames += 1;
+                                        if !first_frame_emitted {
+                                            first_frame_emitted = true;
+                                            println!("REMOTECRAFT_EVENT first_frame");
+                                        }
+                                        let update = FrameUpdate { width: w, height: h, rgba: buf };
+                                        if let Ok(mut g) = net_slot.lock() {
+                                            if let Some(old) = g.replace(update) {
+                                                let _ = net_free_tx.try_send(old.rgba);
+                                            }
+                                        } else {
+                                            let _ = net_free_tx.try_send(update.rgba);
+                                        }
+                                        // Wake the UI right now instead of waiting for a 16ms timer.
+                                        egui_ctx.request_repaint();
+                                    }
+                                    let elapsed = stats_mark.elapsed().as_secs_f64();
+                                    if elapsed >= 1.0 {
+                                        let fps = window_frames as f64 / elapsed;
+                                        println!(
+                                            "REMOTECRAFT_STATS {{\"fps\":{fps:.1},\"frames_received\":{frames_received},\"bytes_received\":{bytes_received}}}"
+                                        );
+                                        window_frames = 0;
+                                        stats_mark = Instant::now();
+                                    }
+                                }
+                                Message::Bye => break,
+                                Message::ClipboardUpdate(cb) => {
+                                    if let Ok(mut guard) = net_clip.lock() {
+                                        if let Some(cs) = guard.as_mut() {
+                                            let _ = cs.apply(&cb);
+                                        }
+                                    }
+                                }
+                                Message::FileReceived { ok, message, .. } => {
+                                    if let Ok(mut g) = net_status.lock() {
+                                        *g = if ok {
+                                            format!("对方已收到：{message}")
+                                        } else {
+                                            format!("发送失败：{message}")
+                                        };
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                writer_task.abort();
+                println!("REMOTECRAFT_EVENT disconnected");
+                let _ = net_shutdown_tx.send(true);
+            });
+
             Ok(Box::new(ViewerWindowApp {
                 title_done: false,
                 window_title: title,
                 allow_input: cli.input,
-                frame_rx,
+                frame_slot,
+                free_bufs_tx,
                 out_tx,
                 shutdown_rx,
                 texture: None,
@@ -549,6 +576,7 @@ fn main() -> anyhow::Result<()> {
             }))
         }),
     );
-    let _ = shutdown_tx.send(true);
+    let _ = shutdown_tx_after.send(true);
+    drop(rt);
     Ok(())
 }
