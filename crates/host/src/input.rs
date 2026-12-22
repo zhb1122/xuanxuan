@@ -869,6 +869,11 @@ pub fn release_participant(held_keys: &HashSet<u16>, held_buttons: &[bool; 3]) {
 pub trait InputBackend: Send + Sync {
     fn inject_on_display(&self, ev: &InputEvent, width: u32, height: u32, display_id: u32);
     fn inject_gesture(&self, injector: &mut GestureInjector, gesture: &TouchpadGesture);
+    /// Inject committed unicode text (IME composition results, emoji, …).
+    /// Platforms without unicode injection fall back to the no-op default.
+    fn inject_text(&self, text: &str) {
+        let _ = text;
+    }
     fn release_participant(&self, held_keys: &HashSet<u16>, held_buttons: &[bool; 3]);
 }
 
@@ -881,6 +886,11 @@ impl InputBackend for OsInputBackend {
 
     fn inject_gesture(&self, injector: &mut GestureInjector, gesture: &TouchpadGesture) {
         injector.inject(gesture);
+    }
+
+    #[cfg(target_os = "windows")]
+    fn inject_text(&self, text: &str) {
+        input_windows::inject_text_unicode(text);
     }
 
     fn release_participant(&self, held_keys: &HashSet<u16>, held_buttons: &[bool; 3]) {

@@ -15,6 +15,11 @@ pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 pub const MAX_FILE_CHUNK: usize = 1024 * 1024;
 pub const DISPLAY_CAPABILITY: &str = "display-switch-v1";
 pub const FILE_TRANSFER_CAPABILITY: &str = "file-transfer-v1";
+/// Host advertises this when it can inject committed IME/unicode text directly
+/// (e.g. Windows `KEYEVENTF_UNICODE`). Viewers must only send `Message::Text`
+/// after seeing this capability — older hosts would reject the unknown variant.
+pub const UNICODE_INPUT_CAPABILITY: &str = "unicode-input-v1";
+pub const MAX_TEXT_INPUT: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -23,6 +28,9 @@ pub enum Message {
     VideoConfig(VideoConfig),
     VideoFrame(VideoFrame),
     Input(InputEvent),
+    /// Committed IME/unicode text (e.g. Chinese composition). Only sent when the
+    /// host advertised `UNICODE_INPUT_CAPABILITY`; never to legacy peers.
+    Text { text: String },
     ClipboardUpdate(ClipboardUpdate),
     Ping { nonce: u64 },
     Pong { nonce: u64 },
@@ -301,6 +309,7 @@ pub enum CoreError {
     Json(serde_json::Error),
     FrameTooLarge(usize),
     InvalidClipboard(String),
+    InvalidText(String),
 }
 
 impl fmt::Display for CoreError {
@@ -310,6 +319,7 @@ impl fmt::Display for CoreError {
             Self::Json(e) => write!(f, "JSON error: {e}"),
             Self::FrameTooLarge(n) => write!(f, "frame length {n} out of bounds"),
             Self::InvalidClipboard(e) => write!(f, "invalid clipboard payload: {e}"),
+            Self::InvalidText(e) => write!(f, "invalid text input payload: {e}"),
         }
     }
 }
@@ -331,6 +341,9 @@ impl From<serde_json::Error> for CoreError {
 pub fn encode(msg: &Message) -> Result<Vec<u8>, CoreError> {
     if let Message::ClipboardUpdate(update) = msg {
         update.validate().map_err(CoreError::InvalidClipboard)?;
+    }
+    if let Message::Text { text } = msg {
+        validate_text_input(text).map_err(CoreError::InvalidText)?;
     }
     if let Message::FileChunk { data, .. } = msg {
         if data.len() > MAX_FILE_CHUNK {
@@ -370,12 +383,33 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Message,
     if let Message::ClipboardUpdate(update) = &msg {
         update.validate().map_err(CoreError::InvalidClipboard)?;
     }
+    if let Message::Text { text } = &msg {
+        validate_text_input(text).map_err(CoreError::InvalidText)?;
+    }
     if let Message::FileChunk { data, .. } = &msg {
         if data.len() > MAX_FILE_CHUNK {
             return Err(CoreError::FrameTooLarge(data.len()));
         }
     }
     Ok(msg)
+}
+
+/// Text-input limits: bounded size, no empty payload, and only tab/newline
+/// control characters (typing must not smuggle in arbitrary control bytes).
+pub fn validate_text_input(text: &str) -> Result<(), String> {
+    if text.is_empty() {
+        return Err("empty text input".into());
+    }
+    if text.len() > MAX_TEXT_INPUT {
+        return Err("text input exceeds 256 KiB".into());
+    }
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+    {
+        return Err("text input contains unsupported control characters".into());
+    }
+    Ok(())
 }
 
 mod serde_bytes {

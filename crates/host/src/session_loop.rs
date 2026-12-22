@@ -5,7 +5,7 @@ use crate::encoder_basic::{clamp_even_dimensions, BasicH264Encoder};
 use crate::input::{default_input_backend, GestureInjector};
 use remotecraft_core::{
     clipboard, read_frame, write_frame, Hello, Message, VideoCodec, VideoConfig, VideoFrame,
-    DISPLAY_CAPABILITY, FILE_TRANSFER_CAPABILITY,
+    DISPLAY_CAPABILITY, FILE_TRANSFER_CAPABILITY, UNICODE_INPUT_CAPABILITY,
 };
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -208,6 +208,7 @@ where
             DISPLAY_CAPABILITY.into(),
             clipboard::CAPABILITY.into(),
             FILE_TRANSFER_CAPABILITY.into(),
+            UNICODE_INPUT_CAPABILITY.into(),
         ],
         displays: disp_list,
         selected_display: display_id,
@@ -286,6 +287,9 @@ where
                 Message::Input(ev) => {
                     backend.inject_on_display(&ev, enc_w, enc_h, display_id);
                 }
+                Message::Text { text } => {
+                    backend.inject_text(&text);
+                }
                 Message::Gesture(g) => {
                     backend.inject_gesture(&mut gestures, &g);
                 }
@@ -313,6 +317,9 @@ where
         for (_, sink) in file_sinks.drain() {
             let _ = std::fs::remove_file(&sink.part_path);
         }
+        // The viewer can disappear while modifiers are held; release them so
+        // Ctrl/Shift/Alt/Win can never stick down on the shared desktop.
+        backend.inject_on_display(&remotecraft_core::InputEvent::modifiers(0), enc_w, enc_h, display_id);
     });
 
     let synthetic = params.synthetic;

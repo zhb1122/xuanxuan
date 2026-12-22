@@ -309,14 +309,9 @@ mod imp {
             }
             let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
             if sent as usize != inputs.len() {
-                // Typically the secure desktop, or a window of higher integrity (UIPI).
-                use std::sync::atomic::{AtomicU32, Ordering};
-                static REFUSED: AtomicU32 = AtomicU32::new(0);
-                let error = windows::core::Error::from_win32();
-                let n = REFUSED.fetch_add(1, Ordering::Relaxed);
-                if n % 200 == 0 {
-                    tracing::warn!("Windows refused injected input ({} so far): {error}", n + 1);
-                }
+                // Typically the secure desktop, UIPI against a higher-integrity target,
+                // or another remote-control tool swallowing injected input.
+                super::log_input_refused();
             }
         }
 
@@ -385,11 +380,21 @@ mod imp {
                     Self::send_inputs(&batch);
                 }
                 InputKind::KeyDown | InputKind::KeyUp => {
-                    // Keep the remote modifier state in lockstep with the snapshot carried
-                    // on every key event, so Ctrl/Shift/Alt/Win combos work reliably even
-                    // if a separate modifier event was missed.
-                    self.sync_modifiers(ev.modifiers);
+                    // Adopt the per-key modifier snapshot only when it reports held
+                    // modifiers; a zero snapshot may simply be stale (e.g. a missed
+                    // ModifiersChanged), and clearing here would break the combo.
+                    // Modifier releases arrive as authoritative Modifiers messages.
+                    if ev.modifiers & 0x0F != 0 {
+                        self.sync_modifiers(ev.modifiers);
+                    }
                     if let Some(vk) = macos_keycode_to_windows_vk(u32::from(ev.key_code)) {
+                        if std::env::var_os("RC_INPUT_DEBUG").is_some() {
+                            tracing::info!(
+                                "RC_INPUT_DEBUG key vk={vk:#04X} down={} mods={:#04x}",
+                                ev.kind == InputKind::KeyDown,
+                                ev.modifiers
+                            );
+                        }
                         let input =
                             Self::make_key_input(VIRTUAL_KEY(vk), ev.kind == InputKind::KeyDown);
                         Self::send_inputs(&[input]);
@@ -462,6 +467,61 @@ mod imp {
 
 #[cfg(target_os = "windows")]
 pub use imp::{nudge_windows_wake_input, WindowsInputBackend};
+
+/// Inject committed unicode text (IME composition results) as `KEYEVENTF_UNICODE`
+/// keystrokes — each UTF-16 unit becomes a key down/up pair that Windows routes
+/// through the normal input pipeline, so Chinese/Japanese/emoji type into any app.
+#[cfg(target_os = "windows")]
+pub fn inject_text_unicode(text: &str) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+        KEYEVENTF_UNICODE,
+    };
+    let units: Vec<u16> = text.encode_utf16().collect();
+    if units.is_empty() {
+        return;
+    }
+    let mut batch = Vec::with_capacity(units.len() * 2);
+    for &unit in &units {
+        for keyup in [false, true] {
+            batch.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(0),
+                        wScan: unit,
+                        dwFlags: if keyup {
+                            KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+                        } else {
+                            KEYEVENTF_UNICODE
+                        },
+                        time: 0,
+                        dwExtraInfo: 0x4444_524D,
+                    },
+                },
+            });
+        }
+    }
+    for chunk in batch.chunks(64) {
+        let sent = unsafe { SendInput(chunk, std::mem::size_of::<INPUT>() as i32) };
+        if sent as usize != chunk.len() {
+            log_input_refused();
+            break;
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn log_input_refused() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static REFUSED: AtomicU32 = AtomicU32::new(0);
+    let n = REFUSED.fetch_add(1, Ordering::Relaxed);
+    if n == 0 {
+        tracing::warn!(
+            "Windows 拒绝了注入的键鼠输入：通常是目标程序以管理员身份运行而璇璇不是，或其他远程软件占用了输入通道。请以管理员身份运行璇璇，或退出其他远程控制软件。"
+        );
+    }
+}
 
 #[cfg(test)]
 mod tests {

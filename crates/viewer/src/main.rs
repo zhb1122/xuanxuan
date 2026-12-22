@@ -19,7 +19,7 @@ use remotecraft_cloud::rendezvous::{
 use remotecraft_core::{clipboard, read_frame, write_frame, InputEvent, Message};
 use std::io::BufRead;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -154,6 +154,9 @@ struct ViewerWindowApp {
     last_clipboard_poll: Instant,
     had_focus: bool,
     transfer_status: Arc<Mutex<String>>,
+    /// Set once the host's Hello advertises `unicode-input-v1`; gates `Message::Text`
+    /// so legacy hosts (which would reject the unknown variant) never receive it.
+    host_text_capable: Arc<AtomicBool>,
 }
 
 impl eframe::App for ViewerWindowApp {
@@ -279,6 +282,22 @@ impl eframe::App for ViewerWindowApp {
 }
 
 impl ViewerWindowApp {
+    /// egui-winit converts Ctrl+C/X/V — plus Ctrl+Insert / Shift+Insert / Shift+Delete
+    /// and the dedicated Copy/Cut/Paste keys — into `Event::Copy/Cut/Paste` and NEVER
+    /// emits the underlying `Event::Key`. Re-emit the combo here, keyed on the current
+    /// modifier snapshot, so copy/cut/paste shortcuts actually reach the remote machine.
+    fn send_remote_combo(&self, vk: u16, mods: u32) {
+        if std::env::var_os("RC_INPUT_DEBUG").is_some() {
+            eprintln!("RC_INPUT_DEBUG combo vk={vk:#06x} mods={mods:#04x}");
+        }
+        let _ = self
+            .out_tx
+            .send(Message::Input(InputEvent::key_with_modifiers(vk, true, mods)));
+        let _ = self
+            .out_tx
+            .send(Message::Input(InputEvent::key_with_modifiers(vk, false, mods)));
+    }
+
     fn forward_ui_events(&mut self, ctx: &Context, _resp: &egui::Response, rect: egui::Rect) {
         let vw = self.video_size.0.max(1) as f64;
         let mods_now = ctx.input(|i| modifiers_mask(i.modifiers));
@@ -306,8 +325,27 @@ impl ViewerWindowApp {
             }
 
             let (cx, cy) = self.last_norm_pos;
+            // Snapshot of currently-held modifiers, captured alongside the event batch:
+            // copy/cut/paste events carry no modifier field of their own.
+            let mods = modifiers_mask(i.modifiers);
+            let host_text_capable = self.host_text_capable.load(Ordering::Relaxed);
             for ev in &i.events {
                 match ev {
+                    // egui-winit swallows these before they ever become Event::Key.
+                    Event::Copy => self.send_remote_combo(0x08, mods), // C
+                    Event::Cut => self.send_remote_combo(0x07, mods),  // X
+                    Event::Paste(_) => self.send_remote_combo(0x09, mods), // V
+                    Event::Text(text) => {
+                        // ASCII text rides along with ordinary Key events; only forward
+                        // non-ASCII (IME composition results, emoji) as unicode text,
+                        // and only to hosts that advertised support for it.
+                        if host_text_capable && text.chars().any(|c| !c.is_ascii()) {
+                            if std::env::var_os("RC_INPUT_DEBUG").is_some() {
+                                eprintln!("RC_INPUT_DEBUG text len={}", text.chars().count());
+                            }
+                            let _ = self.out_tx.send(Message::Text { text: text.clone() });
+                        }
+                    }
                     Event::PointerButton {
                         button,
                         pressed,
@@ -347,6 +385,12 @@ impl ViewerWindowApp {
                         ..
                     } => {
                         if let Some(vk) = egui_key_to_vk(*key) {
+                            if std::env::var_os("RC_INPUT_DEBUG").is_some() {
+                                eprintln!(
+                                    "RC_INPUT_DEBUG key vk={vk:#06x} pressed={pressed} mods={:#04x}",
+                                    modifiers_mask(*modifiers)
+                                );
+                            }
                             let _ = self.out_tx.send(Message::Input(
                                 InputEvent::key_with_modifiers(
                                     vk,
@@ -415,6 +459,7 @@ fn main() -> anyhow::Result<()> {
     let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let clip_sync = Arc::new(Mutex::new(clipboard::ClipboardSync::general().ok()));
+    let host_text_capable = Arc::new(AtomicBool::new(false));
     let transfer_status = Arc::new(Mutex::new(String::new()));
 
     if cli.control_stdin {
@@ -437,6 +482,8 @@ fn main() -> anyhow::Result<()> {
     let app_name = title.clone();
     let app_clip = clip_sync.clone();
     let app_status = transfer_status.clone();
+    let app_text_capable = host_text_capable.clone();
+    let net_text_capable = host_text_capable.clone();
     let rt_handle = rt.handle().clone();
     let shutdown_tx_after = shutdown_tx.clone();
     let _ = eframe::run_native(
@@ -495,6 +542,12 @@ fn main() -> anyhow::Result<()> {
                             match msg {
                                 Message::Hello(h) => {
                                     println!("REMOTECRAFT_CONFIG {} {} 60", h.screen_width, h.screen_height);
+                                    net_text_capable.store(
+                                        h.capabilities
+                                            .iter()
+                                            .any(|c| c == remotecraft_core::UNICODE_INPUT_CAPABILITY),
+                                        Ordering::Relaxed,
+                                    );
                                 }
                                 Message::VideoConfig(cfg) => {
                                     println!("REMOTECRAFT_CONFIG {} {} {}", cfg.width, cfg.height, cfg.fps);
@@ -573,6 +626,7 @@ fn main() -> anyhow::Result<()> {
                 last_clipboard_poll: Instant::now(),
                 had_focus: false,
                 transfer_status: app_status,
+                host_text_capable: app_text_capable,
             }))
         }),
     );
