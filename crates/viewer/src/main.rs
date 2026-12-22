@@ -538,7 +538,15 @@ fn main() -> anyhow::Result<()> {
                     tokio::select! {
                         _ = net_shutdown_rx.changed() => break,
                         res = read_frame(&mut reader) => {
-                            let Ok(msg) = res else { break; };
+                            let msg = match res {
+                                Ok(m) => m,
+                                Err(e) => {
+                                    if std::env::var_os("RC_NET_DEBUG").is_some() {
+                                        eprintln!("RC_NET_DEBUG read_frame error: {e}");
+                                    }
+                                    break;
+                                }
+                            };
                             match msg {
                                 Message::Hello(h) => {
                                     println!("REMOTECRAFT_CONFIG {} {} 60", h.screen_width, h.screen_height);

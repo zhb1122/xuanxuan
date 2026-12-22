@@ -153,6 +153,11 @@ pub struct PendingSession {
     /// TCP port of the coordinator's TLS relay, when offered.
     #[serde(default)]
     pub relay_port: Option<u16>,
+    /// The coordinator multiplexes the relay onto its main HTTPS port as a WebSocket
+    /// (`/relay-ws`) — reachable wherever the control channel is, regardless of whether
+    /// the dedicated relay port is firewalled.
+    #[serde(default)]
+    pub relay_ws: bool,
 }
 
 #[derive(Deserialize)]
@@ -164,6 +169,8 @@ struct ViewerSession {
     relay: bool,
     #[serde(default)]
     relay_port: Option<u16>,
+    #[serde(default)]
+    relay_ws: bool,
 }
 
 static OVERRIDE_STATE_DIR: std::sync::OnceLock<std::sync::RwLock<Option<PathBuf>>> =
@@ -1853,22 +1860,9 @@ async fn gather_udp_control(
     Ok(gathered)
 }
 
-/// Open a TLS stream to the coordinator's relay port and authenticate as this session's role.
-async fn relay_connect(
-    server_url: &str,
-    ca: Option<&str>,
-    session_id: &str,
-    role_token: &str,
-    relay_port: u16,
-) -> Result<BoxStream, CloudError> {
-    use tokio::io::AsyncWriteExt;
-    let url = validate_server_url(server_url)?;
-    let host = url
-        .host_str()
-        .ok_or_else(|| "云服务地址缺少主机名".to_string())?
-        .trim_matches(['[', ']'])
-        .to_string();
-    ensure_rustls_crypto_provider();
+/// Build a rustls client connector pinning the coordinator CA, shared by the relay
+/// transports (dedicated TLS port and the WebSocket-multiplexed path).
+fn relay_tls_connector(ca: Option<&str>) -> Result<tokio_rustls::TlsConnector, CloudError> {
     let pem = ca.ok_or_else(|| "中继连接需要服务器 CA 证书".to_string())?;
     let mut roots = rustls::RootCertStore::empty();
     for cert in parse_pem_certificates(pem)? {
@@ -1883,7 +1877,82 @@ async fn relay_connect(
     .map_err(|e| format!("TLS 协议配置失败：{e}"))?
     .with_root_certificates(roots)
     .with_no_client_auth();
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    Ok(tokio_rustls::TlsConnector::from(Arc::new(config)))
+}
+
+/// Connect the relay over a WebSocket multiplexed onto the coordinator's main HTTPS port.
+/// Works through firewalls/security groups that only allow the primary port; used first,
+/// with the caller falling back to the dedicated relay port when unavailable.
+async fn relay_ws_connect(
+    server_url: &str,
+    ca: Option<&str>,
+    session_id: &str,
+    role_token: &str,
+) -> Result<BoxStream, CloudError> {
+    use tokio::io::AsyncWriteExt;
+    let url = validate_server_url(server_url)?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| "云服务地址缺少主机名".to_string())?
+        .trim_matches(['[', ']'])
+        .to_string();
+    let port = url.port_or_known_default().unwrap_or(443);
+    ensure_rustls_crypto_provider();
+    let connector = relay_tls_connector(ca)?;
+    let tcp = tokio::time::timeout(
+        Duration::from_secs(4),
+        tokio::net::TcpStream::connect((host.as_str(), port)),
+    )
+    .await
+    .map_err(|_| "连接中继服务器超时".to_string())?
+    .map_err(|_| "无法连接中继服务器".to_string())?;
+    let _ = tcp.set_nodelay(true);
+    let server_name = rustls::pki_types::ServerName::try_from(host.clone())
+        .map_err(|_| "中继服务器地址无效".to_string())?;
+    let stream = tokio::time::timeout(
+        Duration::from_secs(4),
+        connector.connect(server_name, tcp),
+    )
+    .await
+    .map_err(|_| "中继 TLS 握手超时".to_string())?
+    .map_err(|_| "中继 TLS 握手失败".to_string())?;
+    let host_header = format!("{host}:{port}");
+    let path = format!("/relay-ws?sid={session_id}&tok={role_token}");
+    let ws = crate::relay_ws::client_handshake(stream, &host_header, &path)
+        .await
+        .map_err(|e| format!("{e}"))?;
+    // Authentication already rode in the request URL; the server feeds those credentials
+    // into its relay pipeline. No inline handshake bytes may be sent here — anything we
+    // write becomes protocol payload for the peer.
+    Ok(Box::new(ws))
+}
+
+/// Open a TLS stream to the coordinator's relay port and authenticate as this session's role.
+async fn relay_connect(
+    server_url: &str,
+    ca: Option<&str>,
+    session_id: &str,
+    role_token: &str,
+    relay_port: u16,
+    prefer_ws: bool,
+) -> Result<BoxStream, CloudError> {
+    use tokio::io::AsyncWriteExt;
+    let url = validate_server_url(server_url)?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| "云服务地址缺少主机名".to_string())?
+        .trim_matches(['[', ']'])
+        .to_string();
+    if prefer_ws {
+        match relay_ws_connect(server_url, ca, session_id, role_token).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) => {
+                eprintln!("中继 WebSocket 通道不可用，回退专用中继端口：{error}");
+            }
+        }
+    }
+    ensure_rustls_crypto_provider();
+    let connector = relay_tls_connector(ca)?;
     let tcp = tokio::time::timeout(
         Duration::from_secs(4),
         tokio::net::TcpStream::connect((host.as_str(), relay_port)),
@@ -2051,6 +2120,7 @@ async fn host_relay_only(
         &session.session_id,
         &session.host_token,
         port,
+        session.relay_ws,
     )
     .await?;
     let label = relay_label(&identity.server_url, port);
@@ -2063,6 +2133,7 @@ async fn viewer_relay_only(
     session_id: &str,
     viewer_token: &str,
     port: u16,
+    prefer_ws: bool,
 ) -> Result<(BoxStream, SelectedPath), CloudError> {
     let stream = relay_connect(
         &settings.server_url,
@@ -2070,6 +2141,7 @@ async fn viewer_relay_only(
         session_id,
         viewer_token,
         port,
+        prefer_ws,
     )
     .await?;
     let label = relay_label(&settings.server_url, port);
@@ -2107,6 +2179,7 @@ async fn open_host_stream_inner(
             &session.session_id,
             &session.host_token,
             port,
+            session.relay_ws,
         ));
         let mut udp_open = true;
         let mut relay_open = true;
@@ -2293,7 +2366,7 @@ async fn open_viewer_stream_with_auth(
     let relay_port = if session.relay { session.relay_port } else { None };
     if policy == NatPolicy::RelayOnly {
         let port = relay_port.ok_or_else(|| "服务器未提供中继端口".to_string())?;
-        return viewer_relay_only(&settings, &session.session_id, &session.viewer_token, port).await;
+        return viewer_relay_only(&settings, &session.session_id, &session.viewer_token, port, session.relay_ws).await;
     }
 
     if let Some(port) = relay_port {
@@ -2319,6 +2392,7 @@ async fn open_viewer_stream_with_auth(
             &session.session_id,
             &session.viewer_token,
             port,
+            session.relay_ws,
         ));
         let mut udp_open = true;
         let mut relay_open = true;
@@ -2344,6 +2418,7 @@ async fn open_viewer_stream_with_auth(
                             &session.session_id,
                             &session.viewer_token,
                             port,
+                            session.relay_ws,
                         )
                         .await
                         {
