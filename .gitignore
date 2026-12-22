@@ -9,3 +9,6 @@ __pycache__/
 *.exe
 *.msi
 cloud.json
+/installer/dist/
+/installer/installer/
+innosetup.exe
