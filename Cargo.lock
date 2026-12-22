@@ -3683,7 +3683,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "remotecraft-cloud"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64 0.22.1",
  "libc",
@@ -3706,7 +3706,7 @@ dependencies = [
 
 [[package]]
 name = "remotecraft-core"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64 0.22.1",
  "cc",
@@ -3720,7 +3720,7 @@ dependencies = [
 
 [[package]]
 name = "remotecraft-daemon"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -3734,7 +3734,7 @@ dependencies = [
 
 [[package]]
 name = "remotecraft-gui"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "eframe",
  "egui",
@@ -3753,7 +3753,7 @@ dependencies = [
 
 [[package]]
 name = "remotecraft-host"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -3773,7 +3773,7 @@ dependencies = [
 
 [[package]]
 name = "remotecraft-nat"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "libc",
  "rand 0.8.8",
@@ -3785,7 +3785,7 @@ dependencies = [
 
 [[package]]
 name = "remotecraft-viewer"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "clap",

@@ -72,6 +72,7 @@ pub struct RemoteCraftApp {
     pub text_scale: usize,
     theme_cache: ThemeCache,
     auto_start_sharing: bool,
+    cloud_auto_started: bool,
     background_service_checked: bool,
     saved_window_pos: Option<[i32; 2]>,
     saved_window_size: Option<[i32; 2]>,
@@ -187,6 +188,7 @@ impl RemoteCraftApp {
             text_scale: ui_prefs.text_scale,
             theme_cache,
             auto_start_sharing: ui_prefs.auto_start_sharing,
+            cloud_auto_started: false,
             background_service_checked: false,
             saved_window_pos: ui_prefs.window_pos,
             saved_window_size: ui_prefs.window_size,
@@ -1973,6 +1975,18 @@ impl eframe::App for RemoteCraftApp {
         }
         self.cloud.set_language(self.lang);
         self.cloud.poll();
+        // Auto-resume sharing across restarts: a cold start schedules a password Lock,
+        // which would otherwise leave the device unconnectable (401) until the user
+        // manually opens the window and starts sharing again. When the user left
+        // sharing enabled, mirror the start button once so the saved access code is
+        // pushed back to the coordinator.
+        if !self.cloud_auto_started
+            && self.auto_start_sharing
+            && crate::service::sharing_enabled()
+        {
+            self.cloud_auto_started = true;
+            self.cloud.start(&crate::session::ConnectConfig::default());
+        }
         if self.cloud.is_running() || self.cloud.password_busy {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
@@ -2354,6 +2368,7 @@ mod tests {
             text_scale: 0,
             theme_cache: ThemeCache::default(),
             auto_start_sharing: true,
+            cloud_auto_started: false,
             background_service_checked: true,
             saved_window_pos: None,
             saved_window_size: None,

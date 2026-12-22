@@ -8,7 +8,7 @@
 
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::task::{Context, Poll};
+use std::task::{ready, Context, Poll};
 
 use base64::Engine as _;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -241,13 +241,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsRelay<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         loop {
-            if !self.app_buf.is_empty() {
-                let n = buf.remaining().min(self.app_buf.len());
-                buf.put_slice(&self.app_buf[..n]);
-                self.app_buf.drain(..n);
+            let this = &mut *self;
+            // Dispatch a queued pong BEFORE waiting on more reads. The heartbeat peer
+            // (aiohttp) closes the connection after a single unanswered ping interval;
+            // an idle session (static screen, still mouse) otherwise never calls
+            // poll_write, so the pong would sit here until the connection is dead.
+            // poll_write_all registers the write waker when the TLS sink is full, so a
+            // Pending return here still gets re-polled once writable.
+            if !this.pong_pending.is_empty() {
+                match poll_write_all(&mut this.inner, cx, &mut this.pong_pending) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(())) => {}
+                }
+            }
+            if !this.app_buf.is_empty() {
+                let n = buf.remaining().min(this.app_buf.len());
+                buf.put_slice(&this.app_buf[..n]);
+                this.app_buf.drain(..n);
                 return Poll::Ready(Ok(()));
             }
-            if self.peer_closed {
+            if this.peer_closed {
                 return Poll::Ready(Ok(()));
             }
             if buf.remaining() == 0 {
@@ -255,17 +269,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsRelay<S> {
             }
             let mut tmp = vec![0u8; 16 * 1024];
             let mut tmp_buf = ReadBuf::new(&mut tmp);
-            match Pin::new(&mut self.inner).poll_read(cx, &mut tmp_buf) {
+            match Pin::new(&mut this.inner).poll_read(cx, &mut tmp_buf) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(())) => {
                     let n = tmp_buf.filled().len();
                     if n == 0 {
-                        self.peer_closed = true;
+                        this.peer_closed = true;
                         continue;
                     }
-                    self.raw_buf.extend_from_slice(&tmp[..n]);
-                    self.drain_frames();
+                    this.raw_buf.extend_from_slice(&tmp[..n]);
+                    this.drain_frames();
                 }
             }
         }
@@ -306,7 +320,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsRelay<S> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let this = &mut *self;
+        if !this.pong_pending.is_empty() {
+            ready!(poll_write_all(&mut this.inner, cx, &mut this.pong_pending))?;
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(

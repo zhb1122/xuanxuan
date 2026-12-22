@@ -351,6 +351,15 @@ mod imp {
                 }
                 InputKind::MouseDown | InputKind::MouseUp => {
                     let down = ev.kind == InputKind::MouseDown;
+                    if std::env::var_os("RC_INPUT_DEBUG").is_some() {
+                        tracing::info!(
+                            "RC_INPUT_DEBUG mouse btn={} down={} at=({:.0},{:.0})",
+                            ev.button,
+                            down,
+                            ev.x,
+                            ev.y
+                        );
+                    }
                     let btn_flag = Self::button_flags(ev.button, down);
                     if let Some((abs_x, abs_y)) =
                         Self::normalize_virtual_desk(ev.x, ev.y, width, height, display_id)

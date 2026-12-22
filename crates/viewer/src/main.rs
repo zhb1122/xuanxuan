@@ -399,6 +399,11 @@ impl ViewerWindowApp {
                         let nx = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0) as f64;
                         let ny = ((pos.y - rect.min.y) / rect.height()).clamp(0.0, 1.0) as f64;
                         self.last_norm_pos = (nx, ny);
+                        if std::env::var_os("RC_INPUT_DEBUG").is_some() {
+                            eprintln!(
+                                "RC_INPUT_DEBUG mouse btn={btn} pressed={pressed} at=({nx:.3},{ny:.3})"
+                            );
+                        }
                         let _ = self.out_tx.send(Message::Input(InputEvent::mouse(
                             btn,
                             *pressed,
